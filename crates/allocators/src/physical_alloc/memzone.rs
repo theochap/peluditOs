@@ -162,8 +162,12 @@ impl<const SIZE: usize> MemZoneExt<SIZE> for MemCell<SIZE> {
         offset: usize,
         _kbox_maker: &mut KMalloc,
     ) -> Result<(), FreeError> {
-        if offset != 0 {
+        if offset != 0 || M::SIZE > Self::SIZE {
             return Err(FreeError::InvalidOffset);
+        }
+
+        if self.is_free() {
+            return Err(FreeError::ZoneAlreadyFree);
         }
 
         *self = Self::Free;
@@ -279,10 +283,11 @@ impl<const BASE: usize, T: MemZoneExt<BASE>> MemZoneExt<BASE> for MemZone<BASE, 
             // If the memzone is free, we can't free anything.
             Self::Free => Err(FreeError::ZoneAlreadyFree),
 
-            // If the memzone is full, we should
-            // Compare the memzone size with the offset.
-            // If the offset is null we should free the whole memzone.
-            Self::Full if offset == 0 => {
+            // The chunk to free has to fit in the memzone.
+            _ if offset + M::SIZE > Self::SIZE => Err(FreeError::InvalidOffset),
+
+            // If the memzone is full and has the size of the chunk to free, we should free the whole memzone.
+            Self::Full if M::SIZE == Self::SIZE => {
                 *self = Self::Free;
                 Ok(())
             }
@@ -299,7 +304,7 @@ impl<const BASE: usize, T: MemZoneExt<BASE>> MemZoneExt<BASE> for MemZone<BASE, 
                 Ok(())
             }
 
-            // If the offset is lower than the memzone size, we should split the memzone and free the chunk of memory that matches the offset.
+            // If the chunk to free is smaller than the memzone, we should split the memzone and free the chunk of memory that matches the offset.
             Self::Full => {
                 self.split(kbox_maker).map_err(FreeError::SplitError)?;
                 self.free::<M>(offset, kbox_maker)

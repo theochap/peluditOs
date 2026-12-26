@@ -28,25 +28,13 @@ impl<T: 'static> KStack<T> {
     }
 
     pub fn push(&mut self, kbox_maker: &mut KMalloc, value: T) -> Result<(), Error> {
-        match self.0.as_mut() {
-            Some(list) => {
-                list.try_map_inner(|inner| {
-                    let inner = kbox_maker.new_box(inner)?;
-
-                    Ok(KStackInner {
-                        head: value,
-                        tail: Self(Some(inner)),
-                    })
-                })?;
-            }
-            None => {
-                let list = kbox_maker.new_box(KStackInner {
-                    head: value,
-                    tail: Self(None),
-                })?;
-                *self = Self(Some(list));
-            }
-        }
+        // Allocate the new node before touching the stack, so that it stays intact if we run out of memory.
+        let mut node = kbox_maker.new_box(KStackInner {
+            head: value,
+            tail: Self(None),
+        })?;
+        node.tail = Self(self.0.take());
+        self.0 = Some(node);
         Ok(())
     }
 
@@ -67,16 +55,8 @@ impl<T: 'static> KStack<T> {
     }
 
     pub fn pop(&mut self) -> Option<T> {
-        let inner = self.0.as_mut()?;
-
-        let head = inner
-            .try_map_inner_with_output(|mut inner| {
-                let tail = inner.tail.0.take().ok_or(())?.take();
-
-                Ok::<_, ()>((tail, inner.head))
-            })
-            .ok()?;
-
+        let KStackInner { head, tail } = self.0.take()?.take();
+        *self = tail;
         Some(head)
     }
 
@@ -125,5 +105,44 @@ impl<'a, T: 'static> Iterator for KListIter<'a, T> {
         let head = list.head()?;
         self.0 = list.tail();
         Some(head)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_kstack_pop_until_empty() {
+        let mut mem = vec![0_u8; 4096];
+        let start = mem.as_mut_ptr() as usize;
+        let mut kmalloc = KMalloc::new(start, start + 4096);
+
+        let mut stack = KStack::new(&mut kmalloc, 1).unwrap();
+        stack.push(&mut kmalloc, 2).unwrap();
+
+        assert_eq!(stack.pop(), Some(2));
+        assert_eq!(stack.pop(), Some(1));
+        assert_eq!(stack.pop(), None);
+        assert_eq!(stack.head(), None);
+
+        stack.push(&mut kmalloc, 3).unwrap();
+        assert_eq!(stack.pop(), Some(3));
+    }
+
+    /// Running out of memory shouldn't lose the elements that are already in the stack.
+    #[test]
+    fn test_kstack_failed_push_keeps_elements() {
+        let mut mem = vec![0_u8; 128];
+        let start = mem.as_mut_ptr() as usize;
+        let mut kmalloc = KMalloc::new(start, start + 128);
+
+        let mut stack = KStack::new(&mut kmalloc, 0).unwrap();
+        let mut len = 1;
+        while stack.push(&mut kmalloc, len).is_ok() {
+            len += 1;
+        }
+
+        assert!(stack.iter().copied().eq((0..len).rev()));
     }
 }

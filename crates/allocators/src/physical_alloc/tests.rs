@@ -1,12 +1,26 @@
 use crate::kmalloc::KMalloc;
-use crate::physical_alloc::buddy::BuddyAllocator;
+use crate::physical_alloc::buddy::{BuddyAllocator, BuddyAllocatorError};
 use crate::physical_alloc::memmap::{MemoryMap, MemoryMapEntry, MemoryMapKind};
-use crate::physical_alloc::memzone::{MemZone, MemZone128, MemZone256, MemZone512, MemZoneExt};
+use crate::physical_alloc::memzone::{
+    FreeError, MemCell, MemZone, MemZone2, MemZone128, MemZone256, MemZone512, MemZoneExt,
+};
 use crate::utils::NonZero;
 
 // Let's allocate a 4KB memzone.
 const MEMZONE_SIZE: usize = 4096;
 const NUM_PAGES: usize = 4 * 512 * MEMZONE_SIZE;
+/// The size of the zones handled by the buddy allocator (2MB).
+const ZONE_SIZE: usize = 512 * MEMZONE_SIZE;
+
+/// Returns `size` bytes of memory along with their start address, aligned to `ZONE_SIZE`.
+///
+/// The buddy allocator expects aligned physical memory, which the host allocator doesn't guarantee.
+/// The vector has to be kept alive for as long as the address is used.
+fn aligned_memory(size: usize) -> (Vec<u8>, usize) {
+    let mut mem = vec![0_u8; size + ZONE_SIZE];
+    let addr = (mem.as_mut_ptr() as usize).next_multiple_of(ZONE_SIZE);
+    (mem, addr)
+}
 
 /// Tries to allocate a kbox on an existing memzone. Ensure that the kbox is
 /// allocated in the memzone and that the data is stored correctly.
@@ -56,10 +70,7 @@ pub struct BuddyAllocatorSetup {
 /// Note: we have to return the last parameter because we need to keep the heap
 /// allocated for the test.
 fn setup_buddy_allocator() -> BuddyAllocatorSetup {
-    let mut mem = vec![0_u8; NUM_PAGES * MEMZONE_SIZE];
-
-    // Let's get the address of the memzone.
-    let memzone_addr = mem.as_mut_ptr() as usize;
+    let (mem, memzone_addr) = aligned_memory(NUM_PAGES * MEMZONE_SIZE);
 
     // Let's create the kernel memory allocator and set it for the memzone.
     let mut kmalloc = KMalloc::new(memzone_addr, memzone_addr + MEMZONE_SIZE);
@@ -278,4 +289,191 @@ fn test_buddy_alloc_free_with_consolidate() {
 
     let second_page = iterator.next().unwrap();
     assert!(second_page.zone.is_free());
+}
+
+/// Two pages that fill a zone get consolidated. Freeing one of them shouldn't free the other.
+#[test]
+fn test_free_keeps_consolidated_neighbour() {
+    let BuddyAllocatorSetup {
+        mut buddy_allocator,
+        mut kmalloc,
+        mem: _mem,
+    } = setup_buddy_allocator();
+
+    let first = buddy_allocator
+        .alloc::<MemCell<MEMZONE_SIZE>>(&mut kmalloc)
+        .unwrap();
+    let second = buddy_allocator
+        .alloc::<MemCell<MEMZONE_SIZE>>(&mut kmalloc)
+        .unwrap();
+    assert_eq!(second, first + MEMZONE_SIZE);
+
+    buddy_allocator
+        .free::<MemCell<MEMZONE_SIZE>>(&mut kmalloc, first)
+        .unwrap();
+
+    // The second page is still allocated, so the two pages can't be handed out together.
+    let pair = buddy_allocator
+        .alloc::<MemZone2<MEMZONE_SIZE>>(&mut kmalloc)
+        .unwrap();
+    assert_eq!(pair, first + 2 * MEMZONE_SIZE);
+
+    // The first page is free again.
+    let page = buddy_allocator
+        .alloc::<MemCell<MEMZONE_SIZE>>(&mut kmalloc)
+        .unwrap();
+    assert_eq!(page, first);
+}
+
+#[test]
+fn test_free_rejects_zone_larger_than_allocation() {
+    let BuddyAllocatorSetup {
+        mut buddy_allocator,
+        mut kmalloc,
+        mem: _mem,
+    } = setup_buddy_allocator();
+
+    let page = buddy_allocator
+        .alloc::<MemCell<MEMZONE_SIZE>>(&mut kmalloc)
+        .unwrap();
+
+    assert_eq!(
+        buddy_allocator.free::<MemZone2<MEMZONE_SIZE>>(&mut kmalloc, page),
+        Err(BuddyAllocatorError::FreeError(FreeError::InvalidOffset))
+    );
+
+    // The page is still allocated, so it can be freed with the right size.
+    buddy_allocator
+        .free::<MemCell<MEMZONE_SIZE>>(&mut kmalloc, page)
+        .unwrap();
+}
+
+#[test]
+fn test_double_free_is_rejected() {
+    let BuddyAllocatorSetup {
+        mut buddy_allocator,
+        mut kmalloc,
+        mem: _mem,
+    } = setup_buddy_allocator();
+
+    // Keep a neighbour allocated so that the freed page isn't consolidated.
+    let _neighbour = buddy_allocator
+        .alloc::<MemCell<MEMZONE_SIZE>>(&mut kmalloc)
+        .unwrap();
+    let page = buddy_allocator
+        .alloc::<MemCell<MEMZONE_SIZE>>(&mut kmalloc)
+        .unwrap();
+
+    buddy_allocator
+        .free::<MemCell<MEMZONE_SIZE>>(&mut kmalloc, page)
+        .unwrap();
+    assert_eq!(
+        buddy_allocator.free::<MemCell<MEMZONE_SIZE>>(&mut kmalloc, page),
+        Err(BuddyAllocatorError::FreeError(FreeError::ZoneAlreadyFree))
+    );
+}
+
+/// Once a memory region is exhausted, the allocator should move on to the next usable one and
+/// return an error, however many times it is called, when there are none left.
+#[test]
+fn test_alloc_across_memory_regions() {
+    let (_mem, first_region) = aligned_memory(8 * ZONE_SIZE);
+    let reserved_region = first_region + 3 * ZONE_SIZE;
+    let second_region = first_region + 5 * ZONE_SIZE;
+
+    let mut kmalloc = KMalloc::new(first_region, first_region + MEMZONE_SIZE);
+
+    // The memory map is a stack, so the first region has to be pushed last.
+    let mut memmap = MemoryMap::new(
+        MemoryMapEntry {
+            base_addr: second_region,
+            length: 2 * ZONE_SIZE,
+            kind: MemoryMapKind::Usable,
+        },
+        &mut kmalloc,
+    )
+    .unwrap();
+    for (base_addr, length, kind) in [
+        (reserved_region, 2 * ZONE_SIZE, MemoryMapKind::Reserved),
+        (first_region, 3 * ZONE_SIZE, MemoryMapKind::Usable),
+    ] {
+        memmap
+            .push(
+                &mut kmalloc,
+                MemoryMapEntry {
+                    base_addr,
+                    length,
+                    kind,
+                },
+            )
+            .unwrap();
+    }
+
+    let mut buddy_allocator = BuddyAllocator::<MEMZONE_SIZE>::new(&mut kmalloc, memmap).unwrap();
+
+    // The first zone of the first region is used by the bootstrap allocator.
+    for expected in [
+        first_region + ZONE_SIZE,
+        first_region + 2 * ZONE_SIZE,
+        second_region,
+        second_region + ZONE_SIZE,
+    ] {
+        assert_eq!(
+            buddy_allocator.alloc::<MemZone512<MEMZONE_SIZE>>(&mut kmalloc),
+            Ok(expected)
+        );
+    }
+
+    for _ in 0..2 {
+        assert_eq!(
+            buddy_allocator.alloc::<MemZone512<MEMZONE_SIZE>>(&mut kmalloc),
+            Err(BuddyAllocatorError::OutOfPhysicalMemoryPages)
+        );
+    }
+}
+
+/// Memory regions don't have to start on a 2MB boundary (on a PC, the main one starts at 1MB), but
+/// the zones have to. The memory below 2MB should never be allocated.
+///
+/// The buddy allocator never accesses the memory it manages, so we can use made up addresses.
+#[test]
+fn test_zones_are_aligned_in_unaligned_regions() {
+    const MB: usize = 1 << 20;
+    const GB: usize = 1 << 30;
+
+    let mut mem = vec![0_u8; MEMZONE_SIZE];
+    let start = mem.as_mut_ptr() as usize;
+    let mut kmalloc = KMalloc::new(start, start + MEMZONE_SIZE);
+
+    let usable = |base_addr, length| MemoryMapEntry {
+        base_addr,
+        length,
+        kind: MemoryMapKind::Usable,
+    };
+
+    // The memory map is a stack: the regions are used from the last one to the first one.
+    let mut memmap = MemoryMap::new(usable(0, 5 * MB), &mut kmalloc).unwrap();
+    memmap.push(&mut kmalloc, usable(GB + MB, 4 * MB)).unwrap();
+    memmap.push(&mut kmalloc, usable(MB, 8 * MB)).unwrap();
+
+    let mut buddy_allocator = BuddyAllocator::<MEMZONE_SIZE>::new(&mut kmalloc, memmap).unwrap();
+
+    // The zone at 2MB is the first one of the first region, it is used by the bootstrap allocator.
+    let zones = [4 * MB, 6 * MB, GB + 2 * MB, 2 * MB];
+    for zone in zones {
+        assert_eq!(
+            buddy_allocator.alloc::<MemZone512<MEMZONE_SIZE>>(&mut kmalloc),
+            Ok(zone)
+        );
+    }
+    assert_eq!(
+        buddy_allocator.alloc::<MemZone512<MEMZONE_SIZE>>(&mut kmalloc),
+        Err(BuddyAllocatorError::OutOfPhysicalMemoryPages)
+    );
+
+    for zone in zones {
+        buddy_allocator
+            .free::<MemZone512<MEMZONE_SIZE>>(&mut kmalloc, zone)
+            .unwrap();
+    }
 }

@@ -63,35 +63,32 @@ impl<const SIZE: usize> BuddyAllocator<SIZE> {
         &mut self,
         kbox_maker: &mut KMalloc,
     ) -> Result<(), BuddyAllocatorError> {
-        let Some(memmap_head) = self.memmap.head() else {
-            return Err(BuddyAllocatorError::OutOfPhysicalMemoryPages);
-        };
-
-        let mut memmap_base = memmap_head.base_addr;
-
-        // Check if we have physical memory available.
-        if self.memmap_cursor + Self::PAGE_SIZE > memmap_head.length {
-            // We have no more physical memory available in the current physical memory zone.
-            // We need to find the next usable physical memory zone.
-            // We do this by iterating over the memory map.
-            let mut found = false;
-            while let Some(next_mem_entry) = self.memmap.pop() {
-                if next_mem_entry.kind == MemoryMapKind::Usable
-                    && next_mem_entry.length > Self::PAGE_SIZE
-                {
-                    found = true;
-                    self.memmap_cursor = 0;
-                    memmap_base = next_mem_entry.base_addr;
-                    break;
-                }
-            }
-
-            if !found {
+        // The head of the memory map is the physical memory zone we're currently allocating from.
+        let start_addr = loop {
+            let Some(memmap_head) = self.memmap.head() else {
                 return Err(BuddyAllocatorError::OutOfPhysicalMemoryPages);
-            }
-        }
+            };
 
-        let start_addr = memmap_base + self.memmap_cursor;
+            // The zones have to be aligned to their size, so we skip the memory before the first 2MB boundary.
+            // We also never use the first 2MB of memory, which contain the BIOS data and the VGA buffer.
+            let first_zone = memmap_head
+                .base_addr
+                .max(Self::PAGE_SIZE)
+                .next_multiple_of(Self::PAGE_SIZE);
+            let start_addr = first_zone + self.memmap_cursor;
+
+            // Check if we have physical memory available.
+            if memmap_head.kind == MemoryMapKind::Usable
+                && start_addr + Self::PAGE_SIZE <= memmap_head.base_addr + memmap_head.length
+            {
+                break start_addr;
+            }
+
+            // We have no more physical memory available in the current physical memory zone.
+            // Discard it and move on to the start of the next one.
+            self.memmap.pop();
+            self.memmap_cursor = 0;
+        };
 
         // We have found a usable physical memory zone.
         // We need to add it to the buddy allocator.

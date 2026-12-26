@@ -51,8 +51,8 @@ impl KMalloc {
         let fat: *mut [T] = ptr::slice_from_raw_parts_mut(next_addr as *mut T, num_elems);
         let ptr = unsafe { &mut *(fat as *mut [T]) };
 
-        // Update the current physical address.
-        self.offset += size;
+        // Update the current offset, including the padding that was added to align the address.
+        self.offset = next_addr + size - self.start_addr;
 
         Ok(ptr)
     }
@@ -78,8 +78,8 @@ impl KMalloc {
         // Allocate the memory.
         let ptr = unsafe { &mut *(next_addr as *mut T) };
 
-        // Update the current physical address.
-        self.offset += size;
+        // Update the current offset, including the padding that was added to align the address.
+        self.offset = next_addr + size - self.start_addr;
 
         Ok(ptr)
     }
@@ -114,5 +114,30 @@ impl KMalloc {
             inner: ptr,
             ref_count: ref_ptr,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The padding added to align an allocation has to be accounted for, otherwise the next
+    /// allocation overlaps with it.
+    #[test]
+    fn test_allocations_do_not_overlap() {
+        let mut mem = vec![0_u64; 64];
+        let start = mem.as_mut_ptr() as usize;
+        let mut kmalloc = KMalloc::new(start, start + 512);
+
+        let _ = kmalloc.reserve_array::<u8>(1).unwrap();
+        let word = kmalloc.reserve_array::<u64>(1).unwrap().as_ptr() as usize;
+        let byte = kmalloc.reserve_array::<u8>(1).unwrap().as_ptr() as usize;
+        assert_eq!(word, start + 8);
+        assert_eq!(byte, start + 16);
+
+        let word = kmalloc.reserve::<u64>().unwrap() as *const u64 as usize;
+        let byte = kmalloc.reserve::<u8>().unwrap() as *const u8 as usize;
+        assert_eq!(word, start + 24);
+        assert_eq!(byte, start + 32);
     }
 }
