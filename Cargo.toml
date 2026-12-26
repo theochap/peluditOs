@@ -7,17 +7,15 @@ resolver = "3"
 # Define workspace members
 members = [
     "crates/graphics",
-    "crates/long-mode"
+    "crates/allocators",
+]
+
+exclude = [
+    "boot"
 ]
 
 [workspace.dependencies]
 lazy_static = { version = "1.5.0", features = ["spin_no_std"] }
 spin = { version = "0.10.0" }
 pelu-graphics = { path = "crates/graphics" }
-cc = { version = "1.2.30" }
-
-[profile.dev]
-panic = "abort"
-
-[profile.release]
-panic = "abort"
+pelu-alloc = { path = "crates/allocators" }
