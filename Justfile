@@ -1,4 +1,4 @@
-import 'crates/long-mode/Justfile'
+import 'boot/Justfile'
 
 WORKSPACE := source_directory()
 
@@ -7,7 +7,7 @@ default:
 
 [working-directory("iso")]
 rebuild-iso:
-    cp {{WORKSPACE}}/target/x86_64-unknown-none/release/peluditOS_x86_64 {{WORKSPACE}}/iso/boot/peluditOS
+    cp {{WORKSPACE}}/boot/target/x86_64-unknown-none/release/peluditOS_x86_64 {{WORKSPACE}}/iso/boot/peluditOS
     -(rm image.iso)
     xorriso -as mkisofs -R -r -J -b limine/limine-bios-cd.bin \
         -no-emul-boot -boot-load-size 4 -boot-info-table -hfsplus \

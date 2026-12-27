@@ -6,7 +6,10 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
+pelu-alloc = { path = "../crates/allocators" }
 pelu-graphics = { path = "../crates/graphics" }
+pelu-multiboot = { path = "../crates/multiboot" }
+spin = { version = "0.10.0" }
 
 [build-dependencies]
 cc = { version = "1.2.30" }

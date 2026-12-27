@@ -10,6 +10,12 @@ struct KStackInner<T: 'static> {
 
 pub struct KStack<T: 'static>(Option<KBox<KStackInner<T>>>);
 
+impl<T: 'static> Default for KStack<T> {
+    fn default() -> Self {
+        Self(None)
+    }
+}
+
 impl<T: 'static> KStack<T> {
     pub fn new(kbox_maker: &mut KMalloc, head: T) -> Result<Self, Error> {
         let list = KMalloc::new_box(

@@ -10,13 +10,17 @@
 .include "long-mode-entry.s"
 
 
+# long-mode-entry.s switches to 64-bit code
+.code32
 .section .text
 .global _start
 
 _start:
     # Set up our custom stack first
-    lea __BOOT_STACK, %esp 
-    addl $0x1000, %esp
+    lea __BOOT_STACK_TOP, %esp
+
+    # Save the address of the multiboot information, print_char overwrites ebx
+    movl %ebx, multiboot_info_ptr
 
     call check_multiboot
 
@@ -49,5 +53,6 @@ long_mode_entry_ptr:
 .section .bss
 .align 16
 __BOOT_STACK:
-    .space 0x1000
+    .space 0x10000
+__BOOT_STACK_TOP:
 

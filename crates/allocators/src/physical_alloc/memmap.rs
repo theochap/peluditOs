@@ -18,6 +18,7 @@ pub enum MemoryMapKind {
     Reserved,
 }
 
+#[derive(Default)]
 pub struct MemoryMap(pub(crate) KStack<MemoryMapEntry>);
 
 impl From<KStack<MemoryMapEntry>> for MemoryMap {
