@@ -459,6 +459,7 @@ fn test_zones_are_aligned_in_unaligned_regions() {
     let mut buddy_allocator = BuddyAllocator::<MEMZONE_SIZE>::new(&mut kmalloc, memmap).unwrap();
 
     // The zone at 2MB is the first one of the first region, it is used by the bootstrap allocator.
+    assert_eq!(buddy_allocator.pages.head().unwrap().start_addr, 2 * MB);
     let zones = [4 * MB, 6 * MB, GB + 2 * MB, 2 * MB];
     for zone in zones {
         assert_eq!(

@@ -2,7 +2,7 @@ use crate::{
     kmalloc::{Error, KMalloc},
     kstack::KStack,
     physical_alloc::{
-        memmap::{MemoryMap, MemoryMapKind},
+        memmap::{MemoryMap, MemoryMapEntry, MemoryMapKind},
         memzone::{
             AllocError, DEFAULT_MEM_CELL_SIZE, ErrorTypeExt, FreeError, MemZone, MemZone512,
             MemZoneExt,
@@ -42,21 +42,37 @@ impl<const SIZE: usize> BuddyAllocator<SIZE> {
     const PAGE_SIZE: usize = MemZone512::<SIZE>::SIZE;
 
     pub fn new(kbox_maker: &mut KMalloc, memmap: MemoryMap) -> Result<Self, Error> {
+        let Some(memmap_head) = memmap.head() else {
+            return Err(Error::OutOfMemory);
+        };
+        let start_addr = Self::first_zone(memmap_head);
+
         // Create the first page.
         Ok(Self {
             pages: KStack::new(
                 kbox_maker,
                 // We allocate the first 2MB page with a full zone. We assume that the bootstrap allocator
-                // doesn't need more than that...
+                // is in that page, and that it doesn't need more than that...
                 BuddyAllocatorPage {
                     zone: MemZone::Full,
-                    start_addr: kbox_maker.start_addr,
+                    start_addr,
                 },
             )?,
             memmap,
             // We have allocated the first 2MB page so the cursor is at the next 2MB page.
             memmap_cursor: Self::PAGE_SIZE,
         })
+    }
+
+    /// Returns the physical address of the first zone of a memory region.
+    ///
+    /// The zones have to be aligned to their size, so we skip the memory before the first 2MB boundary.
+    /// We also never use the first 2MB of memory, which contain the BIOS data and the VGA buffer.
+    fn first_zone(region: &MemoryMapEntry) -> usize {
+        region
+            .base_addr
+            .max(Self::PAGE_SIZE)
+            .next_multiple_of(Self::PAGE_SIZE)
     }
 
     fn try_allocate_new_zone(
@@ -69,13 +85,7 @@ impl<const SIZE: usize> BuddyAllocator<SIZE> {
                 return Err(BuddyAllocatorError::OutOfPhysicalMemoryPages);
             };
 
-            // The zones have to be aligned to their size, so we skip the memory before the first 2MB boundary.
-            // We also never use the first 2MB of memory, which contain the BIOS data and the VGA buffer.
-            let first_zone = memmap_head
-                .base_addr
-                .max(Self::PAGE_SIZE)
-                .next_multiple_of(Self::PAGE_SIZE);
-            let start_addr = first_zone + self.memmap_cursor;
+            let start_addr = Self::first_zone(memmap_head) + self.memmap_cursor;
 
             // Check if we have physical memory available.
             if memmap_head.kind == MemoryMapKind::Usable

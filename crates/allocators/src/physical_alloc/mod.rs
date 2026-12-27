@@ -4,9 +4,9 @@
 //!
 //! We're using a buddy system to manage the allocation of physical memory pages.
 
-mod buddy;
-mod memmap;
-mod memzone;
+pub mod buddy;
+pub mod memmap;
+pub mod memzone;
 
 #[cfg(test)]
 mod tests;

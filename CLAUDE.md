@@ -61,6 +61,7 @@ cargo clippy --tests
    - Enables PAE and long mode via control registers
 4. **Higher Half** (`boot/boot/long-mode-entry.s`): Jumps to `KERNEL_VMA` (`0xffffffff80000000`), where the first GiB of physical memory is mapped, and removes the identity mapping
 5. **Kernel Entry** (`boot/src/main.rs:kmain`): Rust kernel main function
+6. **Physical Memory** (`boot/src/memory.rs`): Gives the multiboot2 memory map (parsed by `crates/multiboot`) to the buddy allocator. The kernel and the bootstrap allocator use the physical memory from 2MB to 4MB
 
 ### Memory Management Architecture
 
@@ -96,4 +97,4 @@ The allocator crate uses conditional compilation for testing:
 - Target triple: `x86_64-unknown-none` (bare metal, no OS)
 - Bootloader: Limine with multiboot2 protocol
 - Image format: ISO with both BIOS and UEFI support
-- Virtual memory: 4-level paging, the first GiB of physical memory is mapped at `KERNEL_VMA` with 2MB pages
+- Virtual memory: 4-level paging, the first GiB of physical memory is mapped at `KERNEL_VMA` with 2MB pages. Use `memory::phys_to_virt` to access a physical address

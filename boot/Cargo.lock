@@ -37,6 +37,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "pelu-alloc"
+version = "0.1.0"
+dependencies = [
+ "spin 0.10.0",
+]
+
+[[package]]
 name = "pelu-graphics"
 version = "0.1.0"
 dependencies = [
@@ -49,8 +56,15 @@ name = "pelu-long"
 version = "0.1.0"
 dependencies = [
  "cc",
+ "pelu-alloc",
  "pelu-graphics",
+ "pelu-multiboot",
+ "spin 0.10.0",
 ]
+
+[[package]]
+name = "pelu-multiboot"
+version = "0.1.0"
 
 [[package]]
 name = "scopeguard"
