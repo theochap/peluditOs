@@ -8,7 +8,7 @@
 .equ MULTIBOOT2_END_TAG_FLAGS, 0
 .equ MULTIBOOT2_END_TAG_SIZE, 8
 
-.section .multiboot2_header
+.section .multiboot2_header, "a"
 
 .align 8
 .global multiboot2_header
@@ -46,6 +46,13 @@ check_multiboot:
     call ok
 
     ret
+
+.section .data
+.align 4
+// Physical address of the multiboot2 information structure
+.global multiboot_info_ptr
+multiboot_info_ptr:
+    .long 0
 
 .section .rodata
 eax_value:

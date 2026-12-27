@@ -3,7 +3,8 @@ use core::{ops::DerefMut, ptr::write_volatile};
 use lazy_static::lazy_static;
 use spin::Mutex;
 
-const VGA_BUFFER_ADDRESS: *mut u8 = 0xb8000 as *mut u8;
+/// The VGA buffer is at the physical address 0xb8000, which the kernel maps in the higher half.
+const VGA_BUFFER_ADDRESS: *mut u8 = 0xffff_ffff_800b_8000 as *mut u8;
 
 pub(crate) const VGA_WIDTH: u8 = 80;
 pub(crate) const VGA_HEIGHT: u8 = 25;
@@ -72,7 +73,7 @@ lazy_static! {
     // TODO: Once we have a proper scheduler, use that instead of a spinlock.
     pub static ref VGA_STATE: Mutex<VgaState> = Mutex::new(VgaState {
         curr_coord: Coord { row: 0, column: 0 },
-        // SAFETY: We know that the VGA buffer is at 0xb8000 and that the vga buffer size is 80x25
+        // SAFETY: We know that the VGA buffer is mapped at VGA_BUFFER_ADDRESS and that the vga buffer size is 80x25
         // so we can safely cast the pointer to a VgaBuffer.
         vga_buffer: unsafe { &mut *(VGA_BUFFER_ADDRESS as *mut VgaBuffer) },
     });

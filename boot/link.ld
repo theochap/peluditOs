@@ -1,72 +1,66 @@
 OUTPUT_FORMAT(elf64-x86-64)
 ENTRY(_start)
 
-KERNEL_LMA = 2M;
-KERNEL_VMA = 0xffffffff80000000;      /* higher‑half base          */
-PAGE_SIZE         = 0x1000;                  /* 4 KiB                     */
+KERNEL_LMA = 2M;                      /* physical load address     */
+KERNEL_VMA = 0xffffffff80000000;      /* higher-half base          */
+PAGE_SIZE  = 0x1000;                  /* 4 KiB                     */
 
 SECTIONS
 {
-    /* keep the file above 2 MiB so real-mode BIOS data is untouched */
     . = KERNEL_LMA;
 
-    /* Multiboot header **must** be < 64 KiB from file start */
+    /* The multiboot header has to be in the first 32 KiB of the file, so it goes first */
     .multiboot2_header : { KEEP(*(.multiboot2_header)) }
 
     /* ----------------------------------------------------------------- */
     /*  1. Early bootstrap (assembly only, identity mapped)              */
+    /*     All of it comes from libboot.a, which is built by build.rs    */
     /* ----------------------------------------------------------------- */
-    .text.boot : {
-        /* Include all sections from the boot library */
-        /boot/*.o *(.text*)
-    }
+    .text.boot   : { *libboot.a:*(.text .text.*) }
+    .rodata.boot : { *libboot.a:*(.rodata .rodata.*) }
+    .data.boot   : { *libboot.a:*(.data .data.*) }
+    .bss.boot    : { *libboot.a:*(.bss .bss.*) }
 
-    .rodata.boot : {
-       /* Include all sections from the boot library */
-       /boot/*.o *(.rodata*) 
-    }
-
-    .data.boot : {
-        /* Include all sections from the boot library */
-       /boot/*.o *(.data*) 
-    }
-
-    .bss.boot : {
-        /* Include all sections from the boot library */
-       /boot/*.o *(.bss*) 
-    }
+    . = ALIGN(PAGE_SIZE);
+    __boot_end = .;
 
     /* ----------------------------------------------------------------- */
-    /*  2. Higher‑half kernel text                                        */
+    /*  2. Higher-half kernel                                            */
+    /*     Linked at KERNEL_VMA + physical address, loaded right after   */
+    /*     the bootstrap code                                            */
     /* ----------------------------------------------------------------- */
-    /* Point the location counter at the virtual base */
-    . = KERNEL_VMA;
+    . += KERNEL_VMA;
 
-    .text ALIGN(4096) : AT(ADDR(.text) - KERNEL_VMA) 
+    .text ALIGN(PAGE_SIZE) : AT(ADDR(.text) - KERNEL_VMA)
     {
-        /* Pull in every .text.* section EXCLUDE the ones from boot library */
-        EXCLUDE_FILE(/boot/*.o) *(.text*)
-    } 
-
-    /* ----------------------------------------------------------------- */
-    /*  3. Read‑only data                                                 */
-    /* ----------------------------------------------------------------- */
-    .rodata ALIGN(4096) : AT(ADDR(.rodata) - KERNEL_VMA)
-    {
-        EXCLUDE_FILE(/boot/*.o) *(.rodata*)
+        *(.text .text.*)
     }
 
-    /* ----------------------------------------------------------------- */
-    /*  4. Writable data and BSS                                          */
-    /* ----------------------------------------------------------------- */
-    .data ALIGN(4096) : AT(ADDR(.data) - KERNEL_VMA)
+    .rodata ALIGN(PAGE_SIZE) : AT(ADDR(.rodata) - KERNEL_VMA)
     {
-        EXCLUDE_FILE(/boot/*.o) *(.data*)
+        *(.rodata .rodata.*)
     }
 
-    .bss : AT(ADDR(.bss) - KERNEL_VMA)
+    .eh_frame : AT(ADDR(.eh_frame) - KERNEL_VMA) { *(.eh_frame .eh_frame.*) }
+
+    .got ALIGN(PAGE_SIZE) : AT(ADDR(.got) - KERNEL_VMA) { *(.got .got.*) }
+
+    .data ALIGN(PAGE_SIZE) : AT(ADDR(.data) - KERNEL_VMA)
     {
-        EXCLUDE_FILE(/boot/*.o) *(COMMON)
-        EXCLUDE_FILE(/boot/*.o) *(.bss*)
+        *(.data .data.*)
     }
+
+    .bss ALIGN(PAGE_SIZE) : AT(ADDR(.bss) - KERNEL_VMA)
+    {
+        *(COMMON)
+        *(.bss .bss.*)
+    }
+
+    . = ALIGN(PAGE_SIZE);
+    __kernel_end = .;
 }
+
+/* The bootstrap code only identity maps the first 4 MiB of memory */
+ASSERT(__boot_end <= 4M, "the bootstrap code has to fit in the identity mapped memory")
+ASSERT(_start < 4M, "_start has to be identity mapped")
+ASSERT(kmain >= KERNEL_VMA, "the kernel has to be linked in the higher half")

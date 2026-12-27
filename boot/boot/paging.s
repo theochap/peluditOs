@@ -3,7 +3,8 @@
 
 .section .text
 .global setup_identity_paging
-// Setup the identity paging for the first 8 large pages of memory (ie 16MiB). This should be largely enough for the kernel bootstrapper
+// Setup the identity paging for the first 2 large pages of memory (ie 4MiB). This should be largely enough for the kernel bootstrapper.
+// This mapping is removed once we're running in the higher half.
 setup_identity_paging:
     leal p4_table, %eax
     leal p3_table, %ecx
@@ -52,7 +53,7 @@ setup_identity_paging:
     ret
 
 // Similar to setup_identity_paging.
-// Maps upper half 2Gb of memory to the kernel. 
+// Maps the first GiB of physical memory at 0xffffffff80000000 (KERNEL_VMA).
 setup_paging_for_kernel:
     leal p4_table, %eax
     leal p3_table_kernel, %ecx
@@ -74,20 +75,21 @@ setup_paging_for_kernel:
     // 0x3 = 0b11 = Present | Writable
     orl $0b11, %ecx
 
-    // set p3 table to point to p2 table
-    movl %ecx, (%eax)
+    // KERNEL_VMA is 2GiB below the end of the address space and each entry of the p3 table maps 1GiB,
+    // so it matches the second to last entry.
+    mov $(512 - 2), %edx
+    movl %ecx, (%eax, %edx, 8)
 
-    // map all the large pages of memory to the first 1Mib + 2GiB of memory
+    // map all the large pages of the p2 table to the first GiB of memory
     movl $0, %edx
     // Reload the address of the p2 table
     leal p2_table_kernel, %eax
 
     .kernel_loop:
-        // Address = %edx * LARGE_PAGE_SIZE + 1MiB (we offset by 1MiB to skip the first 1MiB of memory)
+        // Address = %edx * LARGE_PAGE_SIZE
         // Page Table Entry = Address | Present | Write | Large Page
         movl %edx, %ecx
         imull $0x200000, %ecx
-        addl $0x100000, %ecx
 
         // Set the present, writable, and large page flags
         // 0b10000011 = Present | Writable | Large Page
@@ -98,7 +100,7 @@ setup_paging_for_kernel:
 
         addl $1, %edx
         
-        // 512 entries in a p2 table to be able to map 2GiB of memory
+        // 512 entries in a p2 table to be able to map 1GiB of memory
         cmpl $512, %edx
         jl .kernel_loop
 

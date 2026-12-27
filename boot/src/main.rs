@@ -6,7 +6,7 @@ use core::fmt::Write;
 use pelu_graphics::{clear_screen, kprintln};
 
 #[unsafe(no_mangle)]
-pub extern "C" fn kmain() {
+pub extern "C" fn kmain(_multiboot_info: usize) {
     // Clear the screen...
     clear_screen();
 
