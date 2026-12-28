@@ -20,7 +20,8 @@ const GB: usize = 1 << 30;
 /// allocated in the memzone and that the data is stored correctly.
 #[test]
 fn test_allocate_memzone() {
-    let mut mem = vec![0_u8; MEMZONE_SIZE];
+    // The memory has to be aligned, otherwise the kbox isn't at the start of the memzone.
+    let mut mem = vec![0_u64; MEMZONE_SIZE / size_of::<u64>()];
 
     // Let's get the address of the memzone.
     let memzone_addr = mem.as_mut_ptr() as usize;
@@ -48,11 +49,12 @@ fn test_allocate_memzone() {
     assert_eq!(initial_addr, kmalloc.start_addr);
     assert_eq!(final_addr, kmalloc.end_addr);
 
+    assert_eq!(kbox.inner(), &expected_value);
+
+    // The kbox has exclusive access to its memory, so we can't use it anymore after this.
     let mem_ptr = mem.as_ptr() as *const NonZero<&str>;
     let mem_bytes: &NonZero<&str> = unsafe { &*mem_ptr };
-
     assert_eq!(mem_bytes, &expected_value);
-    assert_eq!(kbox.inner(), &expected_value);
 }
 
 /// Creates a buddy allocator from the base address and the length of its memory regions.
