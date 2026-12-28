@@ -301,6 +301,49 @@ fn test_invalid_address() {
         .unwrap();
 }
 
+/// The memory that isn't owned by the address space can only be mapped outside of the range.
+#[test]
+fn test_unowned() {
+    let range = 2 * GB..3 * GB;
+    let mut setup = Setup::new(16, range.clone());
+    let flags = PageFlags::READ_WRITE;
+    let error = Err(MapError::InvalidAddress);
+
+    let mut map = |virt_addr| unsafe {
+        setup.address_space.map_unowned::<MemZone512>(
+            &mut setup.allocator,
+            virt_addr,
+            4 * MB,
+            flags,
+        )
+    };
+    for virt_addr in [range.start, range.end - 2 * MB, GB + MB] {
+        assert_eq!(map(virt_addr), error);
+    }
+    for virt_addr in [range.start - 2 * MB, range.end, usize::MAX - 2 * MB + 1] {
+        assert_eq!(map(virt_addr), Ok(()));
+        assert_eq!(map(virt_addr), Err(MapError::AlreadyMapped));
+    }
+    assert_eq!(setup.walk(range.end), Some((4 * MB, flags)));
+
+    // It can't be used to get a frame.
+    assert_eq!(
+        setup.unmap::<MemZone512>(range.end),
+        Err(MapError::InvalidAddress)
+    );
+    // The frames can't be lost.
+    setup.map::<MemZone512>(range.start, 6 * MB, flags).unwrap();
+    take_flushed();
+    let mut unmap =
+        |virt_addr| unsafe { setup.address_space.unmap_unowned::<MemZone512>(virt_addr) };
+    assert_eq!(unmap(range.start), error);
+
+    assert_eq!(unmap(range.end), Ok(()));
+    assert_eq!(unmap(range.end), Err(MapError::NotMapped));
+    assert_eq!(take_flushed(), [range.end]);
+    assert_eq!(setup.walk(range.end), None);
+}
+
 #[test]
 fn test_out_of_memory() {
     let start = KERNEL_RANGE.start;

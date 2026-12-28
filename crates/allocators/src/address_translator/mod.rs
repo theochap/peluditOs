@@ -185,7 +185,7 @@ impl AddressSpace {
     ///
     /// # Safety
     /// - The physical memory used by the tables has to be mapped at `phys_offset`.
-    /// - The tables have to be valid. Nothing else can use the ones that map `range`, or change the other ones.
+    /// - The tables have to be valid. Nothing else can change them, and nothing can be mapped in `range` yet.
     /// - If the address space is in use, `flush` has to remove the address from the TLB. It also has to prevent the
     ///   compiler from moving memory accesses across it.
     pub unsafe fn new(
@@ -202,11 +202,22 @@ impl AddressSpace {
         }
     }
 
-    /// Checks that a page can be mapped at a virtual address.
+    /// Checks that a page can be mapped at a virtual address, in the range of the address space.
     fn check_addr<P: Page>(&self, virt_addr: usize) -> Result<(), MapError> {
         let Range { start, end } = self.range;
         let is_in_range = (start..end).contains(&virt_addr) && end - virt_addr >= P::SIZE;
         if is_in_range && virt_addr & P::SIZE_MASK == 0 {
+            Ok(())
+        } else {
+            Err(MapError::InvalidAddress)
+        }
+    }
+
+    /// Same as [`Self::check_addr`], for the memory outside of the range.
+    fn check_addr_outside<P: Page>(&self, virt_addr: usize) -> Result<(), MapError> {
+        let is_outside =
+            virt_addr >= self.range.end || virt_addr.saturating_add(P::SIZE) <= self.range.start;
+        if is_outside && virt_addr & P::SIZE_MASK == 0 {
             Ok(())
         } else {
             Err(MapError::InvalidAddress)
@@ -234,6 +245,25 @@ impl AddressSpace {
         create_table(p3_table.entry_mut(virt_addr), allocator, phys_offset)
     }
 
+    fn set_page<P: Page>(
+        &mut self,
+        allocator: &mut impl FrameAllocator,
+        virt_addr: usize,
+        phys_addr: usize,
+        flags: PageFlags,
+    ) -> Result<(), MapError> {
+        P::set(self, allocator, virt_addr, phys_addr, flags)?;
+        (self.flush)(virt_addr);
+        Ok(())
+    }
+
+    fn remove_page<P: Page>(&mut self, virt_addr: usize) -> Result<usize, MapError> {
+        let phys_addr = P::remove(self, virt_addr).ok_or(MapError::NotMapped)?;
+        // This has to be done before using the memory for something else.
+        (self.flush)(virt_addr);
+        Ok(phys_addr)
+    }
+
     /// Maps a page at a virtual address. The address space owns the frame until the page is unmapped.
     ///
     /// The allocator is used to create the missing page tables. The frame is returned if there is an error.
@@ -246,11 +276,10 @@ impl AddressSpace {
     ) -> Result<(), (MapError, Frame<P>)> {
         let result = self
             .check_addr::<P>(virt_addr)
-            .and_then(|()| P::set(self, allocator, virt_addr, frame.addr(), flags));
+            .and_then(|()| self.set_page::<P>(allocator, virt_addr, frame.addr(), flags));
 
         match result {
             Ok(()) => {
-                (self.flush)(virt_addr);
                 // The page tables own the memory now.
                 let _ = frame.into_addr();
                 Ok(())
@@ -267,13 +296,37 @@ impl AddressSpace {
     /// Nothing can use the memory of the page anymore.
     pub unsafe fn unmap<P: Page>(&mut self, virt_addr: usize) -> Result<Frame<P>, MapError> {
         self.check_addr::<P>(virt_addr)?;
-        let phys_addr = P::remove(self, virt_addr).ok_or(MapError::NotMapped)?;
-
-        // This has to be done before using the frame for something else.
-        (self.flush)(virt_addr);
+        let phys_addr = self.remove_page::<P>(virt_addr)?;
 
         // SAFETY: the entry was created by `map`, from a frame of the same size.
         Ok(unsafe { Frame::from_addr(phys_addr) })
+    }
+
+    /// Maps physical memory that the address space doesn't own, for example to access all of the physical memory.
+    ///
+    /// This has to be outside of the range used by [`Self::map`].
+    ///
+    /// # Safety
+    /// The physical address has to be aligned to the size of the page, and the virtual address can't be used by
+    /// something else.
+    pub unsafe fn map_unowned<P: Page>(
+        &mut self,
+        allocator: &mut impl FrameAllocator,
+        virt_addr: usize,
+        phys_addr: usize,
+        flags: PageFlags,
+    ) -> Result<(), MapError> {
+        self.check_addr_outside::<P>(virt_addr)?;
+        self.set_page::<P>(allocator, virt_addr, phys_addr, flags)
+    }
+
+    /// Unmaps a page outside of the range used by [`Self::map`].
+    ///
+    /// # Safety
+    /// Nothing can use this virtual memory anymore.
+    pub unsafe fn unmap_unowned<P: Page>(&mut self, virt_addr: usize) -> Result<(), MapError> {
+        self.check_addr_outside::<P>(virt_addr)?;
+        self.remove_page::<P>(virt_addr).map(|_| ())
     }
 
     /// Translates a virtual address into a physical address.
