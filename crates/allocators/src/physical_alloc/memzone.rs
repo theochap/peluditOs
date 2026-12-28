@@ -107,10 +107,72 @@ impl<const SIZE: usize> MemZoneExt<SIZE> for MemCell<SIZE> {
     }
 }
 
+/// A memzone that contains 64 cells. Each of them uses a single bit, which is set if the cell is full.
+///
+/// This is equivalent to splitting a [`MemZone`] into cells, but it's a lot smaller and faster.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MemCells64<const SIZE: usize = DEFAULT_MEM_CELL_SIZE>(u64);
+
+impl<const SIZE: usize> MemCells64<SIZE> {
+    /// Returns a mask with the bits used by the first chunk of memory of the given type.
+    const fn mask<T: MemZoneExt<SIZE>>() -> u64 {
+        u64::MAX >> (u64::BITS as usize - T::SIZE / SIZE)
+    }
+}
+
+impl<const SIZE: usize> MemZoneExt<SIZE> for MemCells64<SIZE> {
+    const SIZE: usize = 64 * SIZE;
+
+    fn new(free: bool) -> Self {
+        Self(if free { 0 } else { u64::MAX })
+    }
+
+    fn is_free(&self) -> bool {
+        self.0 == 0
+    }
+
+    fn is_full(&self) -> bool {
+        self.0 == u64::MAX
+    }
+
+    fn alloc<T: MemZoneExt<SIZE>>(&mut self) -> Result<usize, AllocError> {
+        if T::SIZE > Self::SIZE {
+            return Err(AllocError::MemZoneTooSmall {
+                required_size: T::SIZE,
+                available_size: Self::SIZE,
+            });
+        }
+
+        // The chunks have to be aligned to their size.
+        for offset in (0..Self::SIZE).step_by(T::SIZE) {
+            let mask = Self::mask::<T>() << (offset / SIZE);
+            if self.0 & mask == 0 {
+                self.0 |= mask;
+                return Ok(offset);
+            }
+        }
+
+        Err(AllocError::MemZoneNotFree)
+    }
+
+    fn free<M: MemZoneExt<SIZE>>(&mut self, offset: usize) -> Result<(), FreeError> {
+        if offset + M::SIZE > Self::SIZE || offset & M::SIZE_MASK != 0 {
+            return Err(FreeError::InvalidOffset);
+        }
+
+        let mask = Self::mask::<M>() << (offset / SIZE);
+        if self.0 & mask != mask {
+            return Err(FreeError::ZoneAlreadyFree);
+        }
+
+        self.0 &= !mask;
+        Ok(())
+    }
+}
+
 /// A memzone that can be split into two smaller ones.
 ///
-/// Both sides are stored inside of the memzone, so splitting it doesn't need to allocate memory. This doesn't take
-/// more space than the cells: the compiler stores the variant in the values that the first cell doesn't use.
+/// Both sides are stored inside of the memzone, so splitting it doesn't need to allocate memory.
 #[derive(Debug, PartialEq, Eq)]
 pub enum MemZone<const BASE: usize, T: MemZoneExt<BASE>> {
     Free,
@@ -118,8 +180,9 @@ pub enum MemZone<const BASE: usize, T: MemZoneExt<BASE>> {
     Partial { left: T, right: T },
 }
 
-// The layout of the enums isn't guaranteed, so check that a zone only takes one byte for each cell.
-const _: () = assert!(size_of::<MemZone512>() == 512);
+// 8 words for the cells, and 4 for the variants of the zones: the compiler stores the variants of the bigger zones in
+// the unused values of the smaller ones. This isn't guaranteed, so check it.
+const _: () = assert!(size_of::<MemZone512>() == 96);
 
 impl<const BASE: usize, T: MemZoneExt<BASE>> MemZone<BASE, T> {
     fn split(&mut self) {
@@ -259,6 +322,9 @@ macro_rules! define_memzone_types {
     };
 }
 
+/// The smallest zone that is stored. The types of the smaller ones are only used for their sizes.
+pub type MemZone64<const SIZE: usize = DEFAULT_MEM_CELL_SIZE> = MemCells64<SIZE>;
+
 define_memzone_types! {
     base: MemZone2<MemCell>,
     types: [
@@ -266,7 +332,6 @@ define_memzone_types! {
         MemZone8<MemZone4>,
         MemZone16<MemZone8>,
         MemZone32<MemZone16>,
-        MemZone64<MemZone32>,
         MemZone128<MemZone64>,
         MemZone256<MemZone128>,
         MemZone512<MemZone256>

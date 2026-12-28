@@ -3,7 +3,7 @@ use crate::physical_alloc::buddy::{BuddyAllocator, BuddyAllocatorError};
 use crate::physical_alloc::frame::Frame;
 use crate::physical_alloc::memmap::{MemoryMap, MemoryMapEntry, MemoryMapKind};
 use crate::physical_alloc::memzone::{
-    AllocError, FreeError, MemCell, MemZone, MemZone2, MemZone8, MemZone128, MemZone256,
+    AllocError, FreeError, MemCell, MemZone, MemZone2, MemZone8, MemZone64, MemZone128, MemZone256,
     MemZone512, MemZoneExt,
 };
 use crate::utils::NonZero;
@@ -189,7 +189,7 @@ fn test_free_rejects_invalid_frames() {
     let page = buddy_allocator.alloc::<MemCell<MEMZONE_SIZE>>().unwrap();
     let addr = page.addr();
 
-    // Larger than the allocation, or not aligned.
+    // Not aligned to its size.
     for addr in [addr, addr + 1] {
         let frame = unsafe { Frame::<MemZone2<MEMZONE_SIZE>>::from_addr(addr) };
         assert_eq!(
@@ -197,6 +197,13 @@ fn test_free_rejects_invalid_frames() {
             Err(BuddyAllocatorError::FreeError(FreeError::InvalidOffset))
         );
     }
+
+    // Larger than the allocation.
+    let frame = unsafe { Frame::<MemZone8<MEMZONE_SIZE>>::from_addr(neighbour.addr()) };
+    assert_eq!(
+        buddy_allocator.free(frame),
+        Err(BuddyAllocatorError::FreeError(FreeError::ZoneAlreadyFree))
+    );
 
     // Double free.
     buddy_allocator.free(page).unwrap();
@@ -318,6 +325,7 @@ fn test_random_allocations() {
         size::<MemCell<MEMZONE_SIZE>>(),
         size::<MemZone2<MEMZONE_SIZE>>(),
         size::<MemZone8<MEMZONE_SIZE>>(),
+        size::<MemZone64<MEMZONE_SIZE>>(),
         size::<MemZone128<MEMZONE_SIZE>>(),
     ];
 
@@ -360,6 +368,10 @@ fn test_random_allocations() {
             let page = offset / MEMZONE_SIZE;
             used[page..page + size.pages].fill(false);
         }
+
+        // The zone has to be merged as soon as possible.
+        assert_eq!(zone.is_full(), !used.contains(&false));
+        assert_eq!(zone.is_free(), !used.contains(&true));
     }
 
     for (offset, size) in allocated {
