@@ -68,7 +68,7 @@ cargo clippy --tests
 The allocator system (`crates/allocators`) implements a hierarchical memory management design:
 
 #### Core Allocator Types
-- **KMalloc** (`kmalloc.rs`): Bootstrap bump allocator for initial kernel heap setup
+- **KMalloc** (`kmalloc.rs`): Bootstrap bump allocator, only used to create the buddy allocator. After `memory::init`, the kernel uses the types of the `alloc` crate: `memory.rs` registers `Heap` as the global allocator
 - **KBox** (`kbox.rs`): Owned smart pointer for heap-allocated values (kernel equivalent of Box). Dropping it leaks its memory, use `KMalloc::free_box`
 - **FreeList** (`free_list.rs`): Intrusive list of freed blocks. `KMalloc` has one for each block size, up to 128 bytes
 - **KArc** (`karc.rs`): Reference-counted smart pointer for shared ownership
@@ -81,6 +81,7 @@ The allocator system (`crates/allocators`) implements a hierarchical memory mana
   - Each zone can be split into two smaller zones or consolidated
   - Both sides are stored inside of the zone, so splitting doesn't allocate memory. The smallest zones contain 64 cells and use one bit for each (`MemCells64`), so a 2MB zone takes 96 bytes
 - **Frame** (`physical_alloc/frame.rs`): Owned physical memory returned by `BuddyAllocator::alloc`. It has to be given back to `free`, so double frees and wrong sizes don't compile
+- **Heap** (`heap.rs`): General purpose heap on top of the buddy allocator, for sizes that are only known at runtime. Uses free lists of blocks for the sizes up to 2KB
 - **MemoryMap** (`physical_alloc/memmap.rs`): Tracks available/reserved physical memory regions
 
 #### Testing Strategy

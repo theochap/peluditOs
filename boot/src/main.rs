@@ -1,6 +1,9 @@
 #![no_std]
 #![no_main]
 
+extern crate alloc;
+
+use alloc::{format, string::String};
 use core::fmt::Write;
 
 use pelu_graphics::{VGA_STATE, clear_screen, kprintln};
@@ -21,6 +24,11 @@ pub extern "C" fn kmain(multiboot_info: usize) -> ! {
     unsafe { memory::init(multiboot_info) };
     memory::self_test();
     kprintln!("Physical memory allocator ready!");
+    memory::heap_self_test();
+
+    let name = String::from("peluditOs");
+    let message = format!("Hello from the heap of {name}! 6 * 7 = {}", 6 * 7);
+    kprintln!("{message}");
 
     loop {}
 }
