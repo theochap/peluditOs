@@ -1,19 +1,29 @@
-//! Physical memory of the kernel.
+//! Physical memory and heap of the kernel.
 //!
 //! The first GiB of physical memory is mapped at [`KERNEL_VMA`], see `boot/paging.s`. We don't use the
 //! memory after that for now, since the kernel can't access it.
 //!
 //! The kernel is loaded at 2MiB. The first zone of the buddy allocator, from 2MiB to 4MiB, contains the
-//! kernel followed by the bootstrap allocator, which holds the data structures of the buddy allocator.
+//! kernel followed by the bootstrap allocator, which holds the data structures of the buddy allocator. The rest
+//! of the zone is given to the buddy allocator.
+//!
+//! The types of the `alloc` crate (`String`, `Vec`, `Box`...) can be used after calling [`init`].
 
-use core::{fmt::Write, ops::Range, ptr};
+use alloc::{boxed::Box, string::String, vec::Vec};
+use core::{
+    alloc::{GlobalAlloc, Layout},
+    fmt::Write,
+    ops::Range,
+    ptr::{self, NonNull},
+};
 
 use pelu_alloc::{
+    heap::Heap,
     physical_alloc::{
         buddy::{BuddyAllocator, BuddyAllocatorError},
         frame::Frame,
         memmap::{MemoryMap, MemoryMapEntry, MemoryMapKind},
-        memzone::MemZoneExt,
+        memzone::{MemCell, MemZone512, MemZoneExt},
     },
     structs::kmalloc::KMalloc,
 };
@@ -25,6 +35,7 @@ use spin::Mutex;
 const KERNEL_VMA: usize = 0xffff_ffff_8000_0000;
 /// The amount of physical memory that is mapped at `KERNEL_VMA`. Has to match `boot/paging.s`.
 const MAPPED_MEMORY: usize = 1 << 30;
+const PAGE_SIZE: usize = <MemCell as MemZoneExt>::SIZE;
 /// The physical memory that contains the kernel and the bootstrap allocator.
 const KERNEL_ZONE: Range<usize> = 2 << 20..4 << 20;
 
@@ -33,7 +44,61 @@ unsafe extern "C" {
     static __kernel_end: u8;
 }
 
-static BUDDY_ALLOCATOR: Mutex<Option<BuddyAllocator>> = Mutex::new(None);
+struct Memory {
+    buddy_allocator: BuddyAllocator,
+    heap: Heap,
+}
+
+static MEMORY: Mutex<Option<Memory>> = Mutex::new(None);
+
+/// The allocator used by the `alloc` crate.
+struct KernelAllocator;
+
+#[global_allocator]
+static GLOBAL_ALLOCATOR: KernelAllocator = KernelAllocator;
+
+// SAFETY: the blocks of the heap are valid for their layout, and they don't overlap.
+unsafe impl GlobalAlloc for KernelAllocator {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        // This isn't allowed to panic, so return a null pointer if the memory isn't initialized.
+        MEMORY
+            .lock()
+            .as_mut()
+            .and_then(|memory| memory.heap.alloc(&mut memory.buddy_allocator, layout))
+            .map_or(ptr::null_mut(), NonNull::as_ptr)
+    }
+
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        if let Some(memory) = MEMORY.lock().as_mut()
+            && let Some(ptr) = NonNull::new(ptr)
+        {
+            unsafe {
+                memory
+                    .heap
+                    .dealloc(&mut memory.buddy_allocator, ptr, layout)
+            };
+        }
+    }
+
+    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+        // SAFETY: the caller guarantees that the new size is valid for this alignment.
+        let new_layout = unsafe { Layout::from_size_align_unchecked(new_size, layout.align()) };
+
+        // The blocks are often bigger than what was requested.
+        if Heap::block_size(new_layout) == Heap::block_size(layout) {
+            return ptr;
+        }
+
+        unsafe {
+            let new_ptr = self.alloc(new_layout);
+            if !new_ptr.is_null() {
+                ptr::copy_nonoverlapping(ptr, new_ptr, layout.size().min(new_size));
+                self.dealloc(ptr, layout);
+            }
+            new_ptr
+        }
+    }
+}
 
 /// Returns the address at which the kernel can access the given physical address.
 pub fn phys_to_virt(phys_addr: usize) -> *mut u8 {
@@ -44,7 +109,7 @@ pub fn phys_to_virt(phys_addr: usize) -> *mut u8 {
     (KERNEL_VMA + phys_addr) as *mut u8
 }
 
-/// Initializes the physical memory allocator with the memory map from the bootloader.
+/// Initializes the physical memory allocator and the heap with the memory map from the bootloader.
 ///
 /// # Safety
 /// `multiboot_info` has to be the physical address of the multiboot2 information. This function has to
@@ -113,38 +178,49 @@ pub unsafe fn init(multiboot_info: usize) {
         .push(&mut kmalloc, kernel_region)
         .expect("the memory map is too big");
 
-    let buddy_allocator =
+    let mut buddy_allocator =
         BuddyAllocator::new(&mut kmalloc, memmap).expect("cannot create the buddy allocator");
 
-    // TODO: the buddy allocator doesn't need `kmalloc` anymore, use the rest of its memory for the kernel objects.
-    *BUDDY_ALLOCATOR.lock() = Some(buddy_allocator);
+    // The bootstrap allocator isn't needed anymore, so give the pages it didn't use to the buddy allocator.
+    let unused_start = KERNEL_ZONE.end - kmalloc.remaining();
+    for page in (unused_start.next_multiple_of(PAGE_SIZE)..KERNEL_ZONE.end).step_by(PAGE_SIZE) {
+        // SAFETY: the page is in the zone that was reserved for the kernel, and nothing uses it.
+        buddy_allocator
+            .free(unsafe { Frame::<MemCell>::from_addr(page) })
+            .expect("the kernel zone isn't reserved");
+    }
+
+    *MEMORY.lock() = Some(Memory {
+        buddy_allocator,
+        heap: Heap::new(KERNEL_VMA),
+    });
 }
 
 /// Allocates a zone of physical memory.
 ///
 /// The memory isn't initialized. Use [`phys_to_virt`] to access it.
 pub fn alloc<Zone: MemZoneExt>() -> Result<Frame<Zone>, BuddyAllocatorError> {
-    BUDDY_ALLOCATOR
+    MEMORY
         .lock()
         .as_mut()
         .expect("the memory isn't initialized")
+        .buddy_allocator
         .alloc()
 }
 
 /// Frees a zone of physical memory that was allocated with [`alloc`].
 pub fn free<Zone: MemZoneExt>(frame: Frame<Zone>) {
-    BUDDY_ALLOCATOR
+    MEMORY
         .lock()
         .as_mut()
         .expect("the memory isn't initialized")
+        .buddy_allocator
         .free(frame)
         .expect("the frame wasn't allocated by the buddy allocator");
 }
 
 /// Checks that we can allocate, access and free physical memory.
 pub fn self_test() {
-    use pelu_alloc::physical_alloc::memzone::{MemCell, MemZone512};
-
     /// The addresses of all the words of a frame.
     fn words<Zone: MemZoneExt>(frame: &Frame<Zone>) -> impl Iterator<Item = usize> + use<Zone> {
         (frame.addr()..frame.addr() + Zone::SIZE).step_by(size_of::<usize>())
@@ -194,4 +270,34 @@ pub fn self_test() {
     free(page);
     free(other_page);
     free(large_page);
+}
+
+/// Checks that the types of the `alloc` crate can be used.
+pub fn heap_self_test() {
+    let boxed = Box::new(0x1234_u64);
+
+    // This is reallocated several times, first from the free lists and then from the buddy allocator.
+    let numbers: Vec<usize> = {
+        let mut numbers = Vec::new();
+        numbers.extend(0..10);
+        (10..100_000).for_each(|number| numbers.push(number));
+        numbers
+    };
+    let mut text = String::new();
+    for number in &numbers[..1000] {
+        write!(text, "{number},").expect("cannot write to a string");
+    }
+
+    assert!(numbers.iter().copied().eq(0..100_000));
+    assert!(
+        text.split_terminator(',')
+            .map(|number| number.parse::<usize>())
+            .eq((0..1000).map(Ok))
+    );
+    assert_eq!(*boxed, 0x1234);
+
+    // The memory that is freed is used again.
+    let addr = &raw const *boxed;
+    drop(boxed);
+    assert_eq!(&raw const *Box::new(0_u64), addr);
 }

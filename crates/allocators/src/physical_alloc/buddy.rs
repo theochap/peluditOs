@@ -5,7 +5,10 @@ use crate::{
     physical_alloc::{
         frame::Frame,
         memmap::{MemoryMap, MemoryMapEntry, MemoryMapKind},
-        memzone::{DEFAULT_MEM_CELL_SIZE, FreeError, MemZone, MemZone512, MemZoneExt},
+        memzone::{
+            DEFAULT_MEM_CELL_SIZE, FreeError, MemCell, MemZone, MemZone2, MemZone4, MemZone8,
+            MemZone16, MemZone32, MemZone64, MemZone128, MemZone256, MemZone512, MemZoneExt,
+        },
     },
 };
 
@@ -22,7 +25,27 @@ pub struct BuddyAllocator<const SIZE: usize = DEFAULT_MEM_CELL_SIZE> {
 pub enum BuddyAllocatorError {
     OutOfPhysicalMemoryPages,
     OffsetInvalid,
+    SizeInvalid,
     FreeError(FreeError),
+}
+
+/// Calls a method with the type of the memzone that has the given size.
+macro_rules! match_size {
+    ($size:expr, $self:ident.$method:ident($($arg:expr),*)) => {
+        match $size {
+            size if size == MemCell::<SIZE>::SIZE => $self.$method::<MemCell<SIZE>>($($arg),*),
+            size if size == MemZone2::<SIZE>::SIZE => $self.$method::<MemZone2<SIZE>>($($arg),*),
+            size if size == MemZone4::<SIZE>::SIZE => $self.$method::<MemZone4<SIZE>>($($arg),*),
+            size if size == MemZone8::<SIZE>::SIZE => $self.$method::<MemZone8<SIZE>>($($arg),*),
+            size if size == MemZone16::<SIZE>::SIZE => $self.$method::<MemZone16<SIZE>>($($arg),*),
+            size if size == MemZone32::<SIZE>::SIZE => $self.$method::<MemZone32<SIZE>>($($arg),*),
+            size if size == MemZone64::<SIZE>::SIZE => $self.$method::<MemZone64<SIZE>>($($arg),*),
+            size if size == MemZone128::<SIZE>::SIZE => $self.$method::<MemZone128<SIZE>>($($arg),*),
+            size if size == MemZone256::<SIZE>::SIZE => $self.$method::<MemZone256<SIZE>>($($arg),*),
+            size if size == MemZone512::<SIZE>::SIZE => $self.$method::<MemZone512<SIZE>>($($arg),*),
+            _ => Err(BuddyAllocatorError::SizeInvalid),
+        }
+    };
 }
 
 impl<const SIZE: usize> BuddyAllocator<SIZE> {
@@ -128,5 +151,35 @@ impl<const SIZE: usize> BuddyAllocator<SIZE> {
         self.first_free = self.first_free.min(index);
 
         Ok(())
+    }
+
+    fn alloc_addr<T: MemZoneExt<SIZE>>(&mut self) -> Result<usize, BuddyAllocatorError> {
+        self.alloc::<T>().map(Frame::into_addr)
+    }
+
+    unsafe fn free_addr<T: MemZoneExt<SIZE>>(
+        &mut self,
+        addr: usize,
+    ) -> Result<(), BuddyAllocatorError> {
+        self.free(unsafe { Frame::<T>::from_addr(addr) })
+    }
+
+    /// Same as [`Self::alloc`], for a size that is only known at runtime. Returns the physical address of the memory.
+    ///
+    /// The size has to be the one of a memzone: a power of two, from a single cell to 2MB.
+    pub fn alloc_size(&mut self, size: usize) -> Result<usize, BuddyAllocatorError> {
+        match_size!(size, self.alloc_addr())
+    }
+
+    /// Frees memory that was allocated with [`Self::alloc_size`].
+    ///
+    /// # Safety
+    /// The address has to come from [`Self::alloc_size`], with the same size. The memory can't be used after this.
+    pub unsafe fn free_size(
+        &mut self,
+        addr: usize,
+        size: usize,
+    ) -> Result<(), BuddyAllocatorError> {
+        unsafe { match_size!(size, self.free_addr(addr)) }
     }
 }

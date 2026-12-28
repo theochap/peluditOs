@@ -46,6 +46,7 @@ impl<T> Frame<T> {
     ///
     /// # Safety
     /// The address has to come from [`Self::into_addr`], called on a frame of the same type. It can only be used once.
+    /// It can also be the address of memory that the buddy allocator reserved, once nothing uses it anymore.
     pub unsafe fn from_addr(addr: usize) -> Self {
         Self {
             addr,
