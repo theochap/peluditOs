@@ -11,6 +11,9 @@ use crate::utils::NonZero;
 /// A kernel box.
 ///
 /// This is a wrapper around a statically allocated value.
+///
+/// Dropping a box doesn't free its memory, since the box doesn't have access to the allocator.
+/// Use [`KMalloc::free_box`](crate::kmalloc::KMalloc::free_box) to be able to use the memory again.
 #[derive(Debug, PartialEq, Eq)]
 pub struct KBox<T: 'static>(pub(super) &'static mut NonZero<T>);
 
@@ -18,12 +21,6 @@ pub struct KBox<T: 'static>(pub(super) &'static mut NonZero<T>);
 impl<T: 'static> KBox<T> {
     pub fn inner(&self) -> &NonZero<T> {
         &self.0
-    }
-}
-
-impl<T: 'static> Drop for KBox<T> {
-    fn drop(&mut self) {
-        // TODO: free the object inside the memory allocator.
     }
 }
 

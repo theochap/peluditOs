@@ -1,3 +1,5 @@
+use core::mem;
+
 use crate::{kbox::KBox, kmalloc::KMalloc};
 
 pub const DEFAULT_MEM_CELL_SIZE: usize = 1 << 12;
@@ -187,26 +189,25 @@ impl<const BASE: usize, T: MemZoneExt<BASE>> MemZone<BASE, T> {
         let left = kbox_maker
             .new_box(T::new(self.is_free()))
             .map_err(|_| SplitError::AllocError)?;
-        let right = kbox_maker
-            .new_box(T::new(self.is_free()))
-            .map_err(|_| SplitError::AllocError)?;
+        let Ok(right) = kbox_maker.new_box(T::new(self.is_free())) else {
+            kbox_maker.free_box(left);
+            return Err(SplitError::AllocError);
+        };
         *self = Self::Partial { left, right };
         Ok(())
     }
 
-    fn consolidate(&mut self) {
-        match self {
-            Self::Partial { left, right, .. } if left.is_free() && right.is_free() => {
-                *self = Self::Free;
-            }
+    /// Merges both sides of the memzone if they are free, or if they are full, and frees the memory they were using.
+    fn consolidate(&mut self, kbox_maker: &mut KMalloc) {
+        let merged = match self {
+            Self::Partial { left, right } if left.is_free() && right.is_free() => Self::Free,
+            Self::Partial { left, right } if left.is_full() && right.is_full() => Self::Full,
+            _ => return,
+        };
 
-            Self::Partial { left, right, .. } if left.is_full() && right.is_full() => {
-                *self = Self::Full;
-            }
-
-            _ => {
-                // Do nothing.
-            }
+        if let Self::Partial { left, right } = mem::replace(self, merged) {
+            kbox_maker.free_box(left);
+            kbox_maker.free_box(right);
         }
     }
 }
@@ -245,19 +246,17 @@ impl<const BASE: usize, T: MemZoneExt<BASE>> MemZoneExt<BASE> for MemZone<BASE, 
             Self::Full => Err(AllocError::MemZoneNotFree),
 
             Self::Partial { left, right, .. } => {
-                let offset = match left.alloc::<M>(kbox_maker) {
-                    Ok(offset) => offset,
-                    Err(_) => {
-                        // If the left side failed, we need to allocate on the right side.
-                        // We need to add the size of the left side to the offset to get the correct offset on the right side.
-                        T::SIZE + right.alloc::<M>(kbox_maker)?
-                    }
-                };
+                let result = left.alloc::<M>(kbox_maker).or_else(|_| {
+                    // If the left side failed, we need to allocate on the right side.
+                    // We need to add the size of the left side to the offset to get the correct offset on the right side.
+                    Ok(T::SIZE + right.alloc::<M>(kbox_maker)?)
+                });
 
                 // We need to consolidate the memzone to ensure that the left and right sides are not split.
-                self.consolidate();
+                // This is also needed after an error, if we split the memzone but couldn't split one of its sides.
+                self.consolidate(kbox_maker);
 
-                Ok(offset)
+                result
             }
 
             // If the memzone is free and the size is the same as the required size, we can allocate the whole memzone.
@@ -293,15 +292,16 @@ impl<const BASE: usize, T: MemZoneExt<BASE>> MemZoneExt<BASE> for MemZone<BASE, 
             }
 
             Self::Partial { left, right, .. } => {
-                if offset < T::SIZE {
-                    left.free::<M>(offset, kbox_maker)?;
+                let result = if offset < T::SIZE {
+                    left.free::<M>(offset, kbox_maker)
                 } else {
-                    right.free::<M>(offset - T::SIZE, kbox_maker)?;
-                }
+                    right.free::<M>(offset - T::SIZE, kbox_maker)
+                };
 
-                self.consolidate();
+                // Same as in `alloc`, this is also needed after an error.
+                self.consolidate(kbox_maker);
 
-                Ok(())
+                result
             }
 
             // If the chunk to free is smaller than the memzone, we should split the memzone and free the chunk of memory that matches the offset.

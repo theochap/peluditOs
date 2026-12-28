@@ -2,7 +2,8 @@ use crate::kmalloc::KMalloc;
 use crate::physical_alloc::buddy::{BuddyAllocator, BuddyAllocatorError};
 use crate::physical_alloc::memmap::{MemoryMap, MemoryMapEntry, MemoryMapKind};
 use crate::physical_alloc::memzone::{
-    FreeError, MemCell, MemZone, MemZone2, MemZone128, MemZone256, MemZone512, MemZoneExt,
+    AllocError, FreeError, MemCell, MemZone, MemZone2, MemZone128, MemZone256, MemZone512,
+    MemZoneExt, SplitError,
 };
 use crate::utils::NonZero;
 
@@ -477,4 +478,82 @@ fn test_zones_are_aligned_in_unaligned_regions() {
             .free::<MemZone512<MEMZONE_SIZE>>(&mut kmalloc, zone)
             .unwrap();
     }
+}
+
+/// Returns the memory of the bootstrap allocator, and a buddy allocator for `num_zones` zones.
+///
+/// The bootstrap allocator isn't in the memory managed by the buddy allocator, but its first zone is
+/// still reserved.
+fn setup_with_heap(
+    heap_size: usize,
+    base_addr: usize,
+    num_zones: usize,
+) -> (Vec<u64>, KMalloc, BuddyAllocator<MEMZONE_SIZE>) {
+    let mut heap = vec![0_u64; heap_size / size_of::<u64>()];
+    let start = heap.as_mut_ptr() as usize;
+    let mut kmalloc = KMalloc::new(start, start + heap_size);
+
+    let memmap = MemoryMap::new(
+        MemoryMapEntry {
+            base_addr,
+            length: num_zones * ZONE_SIZE,
+            kind: MemoryMapKind::Usable,
+        },
+        &mut kmalloc,
+    )
+    .unwrap();
+    let buddy_allocator = BuddyAllocator::new(&mut kmalloc, memmap).unwrap();
+
+    (heap, kmalloc, buddy_allocator)
+}
+
+/// Merging zones has to free the memory that was used to split them.
+#[test]
+fn test_split_memory_is_reused() {
+    let (_heap, mut kmalloc, mut buddy_allocator) = setup_with_heap(MEMZONE_SIZE, ZONE_SIZE, 2);
+
+    let mut offset = None;
+    for _ in 0..1000 {
+        let page = buddy_allocator
+            .alloc::<MemCell<MEMZONE_SIZE>>(&mut kmalloc)
+            .unwrap();
+        buddy_allocator
+            .free::<MemCell<MEMZONE_SIZE>>(&mut kmalloc, page)
+            .unwrap();
+        // Only the first allocation needs new memory.
+        assert_eq!(*offset.get_or_insert(kmalloc.offset), kmalloc.offset);
+    }
+}
+
+/// If there isn't enough memory to split a zone, the zones that were split have to be merged back.
+#[test]
+fn test_failed_split_is_reverted() {
+    // Enough for the memory map and two zones, but not to split a zone down to a single page.
+    let (_heap, mut kmalloc, mut buddy_allocator) = setup_with_heap(256, ZONE_SIZE, 2);
+
+    for _ in 0..2 {
+        assert_eq!(
+            buddy_allocator.alloc::<MemCell<MEMZONE_SIZE>>(&mut kmalloc),
+            Err(BuddyAllocatorError::AllocationFailed(
+                AllocError::SplitError(SplitError::AllocError)
+            ))
+        );
+        assert!(buddy_allocator.pages.head().unwrap().zone.is_free());
+    }
+
+    let zone = buddy_allocator
+        .alloc::<MemZone512<MEMZONE_SIZE>>(&mut kmalloc)
+        .unwrap();
+
+    // The same goes for `free`, the zone has to stay allocated.
+    assert_eq!(
+        buddy_allocator.free::<MemCell<MEMZONE_SIZE>>(&mut kmalloc, zone),
+        Err(BuddyAllocatorError::FreeError(FreeError::SplitError(
+            SplitError::AllocError
+        )))
+    );
+    assert!(buddy_allocator.pages.head().unwrap().zone.is_full());
+    buddy_allocator
+        .free::<MemZone512<MEMZONE_SIZE>>(&mut kmalloc, zone)
+        .unwrap();
 }

@@ -1,6 +1,11 @@
-use core::ptr::{self};
+use core::ptr::{self, NonNull};
 
-use crate::{kbox::KBox, kcell::KCell, krc::KRc, utils::NonZero};
+use crate::{free_list::FreeList, kbox::KBox, kcell::KCell, krc::KRc, utils::NonZero};
+
+/// The size of the blocks is a multiple of this value.
+const BLOCK_ALIGN: usize = FreeList::MIN_BLOCK_SIZE;
+/// There is a free list for each block size, up to 128 bytes. The bigger blocks aren't used again.
+const NUM_FREE_LISTS: usize = 16;
 
 #[derive(Debug)]
 pub struct KMalloc {
@@ -12,6 +17,9 @@ pub struct KMalloc {
 
     /// The virtual end address of the allocation space.
     pub(crate) end_addr: usize,
+
+    /// The blocks that were freed. The list at index `i` contains the blocks of `(i + 1) * BLOCK_ALIGN` bytes.
+    free_lists: [FreeList; NUM_FREE_LISTS],
 }
 
 /// The error returned when the allocator runs out of memory.
@@ -26,62 +34,70 @@ impl KMalloc {
             start_addr: kalloc_start,
             offset: 0,
             end_addr,
+            free_lists: [const { FreeList::new() }; NUM_FREE_LISTS],
         }
+    }
+
+    /// Reserves memory at the end of the allocation space, and returns its address.
+    #[inline(always)]
+    fn bump(&mut self, size: usize, align: usize) -> Result<usize, Error> {
+        // Get the next available address that is aligned.
+        let next_addr = (self.start_addr + self.offset).next_multiple_of(align);
+
+        // If the next address is greater than the end of the allocation space, return an error.
+        // The allocator should then bump the memory map to make more space.
+        if next_addr + size > self.end_addr {
+            return Err(Error::OutOfMemory);
+        }
+
+        // Update the current offset, including the padding that was added to align the address.
+        self.offset = next_addr + size - self.start_addr;
+
+        Ok(next_addr)
     }
 
     /// Reserves memory for an array of the provided type and of size `num_elems`.
     #[inline(always)]
     pub fn reserve_array<T>(&mut self, num_elems: usize) -> Result<&'static mut [T], Error> {
-        // Find the size of the type.
-        let size = core::mem::size_of::<T>() * num_elems;
+        let addr = self.bump(size_of::<T>() * num_elems, align_of::<T>())?;
 
-        // Find the size of the alignment.
-        let align = core::mem::align_of::<T>();
+        let fat: *mut [T] = ptr::slice_from_raw_parts_mut(addr as *mut T, num_elems);
+        Ok(unsafe { &mut *fat })
+    }
 
-        // Get the next available address that is aligned.
-        let next_addr = (self.start_addr + self.offset + align - 1).div_euclid(align) * align;
+    /// The size of the block that contains a value of the given type.
+    const fn block_size<T>() -> usize {
+        let size = size_of::<T>().next_multiple_of(BLOCK_ALIGN);
+        if size == 0 { BLOCK_ALIGN } else { size }
+    }
 
-        // If the next address is greater than the end of the allocation space, return an error.
-        // The allocator should then bump the memory map to make more space.
-        if next_addr + size > self.end_addr {
-            return Err(Error::OutOfMemory);
-        }
-
-        // Allocate the memory.
-        let fat: *mut [T] = ptr::slice_from_raw_parts_mut(next_addr as *mut T, num_elems);
-        let ptr = unsafe { &mut *(fat as *mut [T]) };
-
-        // Update the current offset, including the padding that was added to align the address.
-        self.offset = next_addr + size - self.start_addr;
-
-        Ok(ptr)
+    /// The free list for the blocks that contain a value of the given type, if they aren't too big.
+    #[inline(always)]
+    fn free_list<T>(&mut self) -> Option<&mut FreeList> {
+        self.free_lists
+            .get_mut(Self::block_size::<T>() / BLOCK_ALIGN - 1)
     }
 
     /// Reserves memory for the given type but doesn't initialize it.
     #[inline(always)]
     fn reserve<T>(&mut self) -> Result<&'static mut T, Error> {
-        // Find the size of the type.
-        let size = core::mem::size_of::<T>();
+        let size = Self::block_size::<T>();
+        let align = align_of::<T>().max(BLOCK_ALIGN);
 
-        // Find the size of the alignment.
-        let align = core::mem::align_of::<T>();
-
-        // Get the next available address that is aligned.
-        let next_addr = (self.start_addr + self.offset + align - 1).div_euclid(align) * align;
-
-        // If the next address is greater than the end of the allocation space, return an error.
-        // The allocator should then bump the memory map to make more space.
-        if next_addr + size > self.end_addr {
-            return Err(Error::OutOfMemory);
+        // Use a block that was freed, if there is one. They are only aligned to `BLOCK_ALIGN`.
+        if align == BLOCK_ALIGN
+            && let Some(block) = self.free_list::<T>().and_then(FreeList::pop)
+        {
+            // SAFETY: nothing else uses the block, and it has the right size and alignment for `T`.
+            // It has to be zeroed, since `alloc` drops the previous value.
+            unsafe {
+                block.write_bytes(0, size);
+                return Ok(block.cast().as_mut());
+            }
         }
 
-        // Allocate the memory.
-        let ptr = unsafe { &mut *(next_addr as *mut T) };
-
-        // Update the current offset, including the padding that was added to align the address.
-        self.offset = next_addr + size - self.start_addr;
-
-        Ok(ptr)
+        let addr = self.bump(size, align)?;
+        Ok(unsafe { &mut *(addr as *mut T) })
     }
 
     /// Allocates memory for the given type and initializes it with the given value.
@@ -102,6 +118,27 @@ impl KMalloc {
 
         // Return the kbox.
         Ok(KBox(ptr))
+    }
+
+    /// Frees a kbox and returns the value it contained.
+    ///
+    /// The memory can be used again by the next allocations of the same size.
+    pub fn free_box<T: 'static>(&mut self, kbox: KBox<T>) -> T {
+        let KBox(ptr) = kbox;
+        let value = ptr.take();
+
+        // Go through the address, because the block can be bigger than the value.
+        let block = NonNull::new(ptr as *mut NonZero<T> as usize as *mut u8);
+
+        if let Some(list) = self.free_list::<NonZero<T>>()
+            && let Some(block) = block
+        {
+            // SAFETY: the block was allocated by `reserve`, so its size and alignment are valid for the
+            // list. We own the kbox, so nothing else can access it.
+            unsafe { list.push(block) };
+        }
+
+        value
     }
 
     pub fn new_rc<T: 'static>(&mut self, addr: T) -> Result<KRc<T>, Error> {
@@ -139,5 +176,82 @@ mod tests {
         let byte = kmalloc.reserve::<u8>().unwrap() as *const u8 as usize;
         assert_eq!(word, start + 24);
         assert_eq!(byte, start + 32);
+    }
+
+    fn addr<T>(kbox: &KBox<T>) -> usize {
+        &raw const **kbox as usize
+    }
+
+    #[test]
+    fn test_free_box_reuses_memory() {
+        let mut mem = vec![0_u64; 64];
+        let start = mem.as_mut_ptr() as usize;
+        let mut kmalloc = KMalloc::new(start, start + 512);
+
+        // These boxes need blocks of 8 and 24 bytes.
+        let bytes = [1_u8, 2, 3].map(|value| kmalloc.new_box(value).unwrap());
+        let words = [[4_u64; 2], [5; 2]].map(|value| kmalloc.new_box(value).unwrap());
+        let byte_addrs = bytes.each_ref().map(addr);
+        let word_addrs = words.each_ref().map(addr);
+        let offset = kmalloc.offset;
+
+        assert_eq!(bytes.map(|kbox| kmalloc.free_box(kbox)), [1, 2, 3]);
+        assert_eq!(words.map(|kbox| kmalloc.free_box(kbox)), [[4; 2], [5; 2]]);
+
+        // The last blocks that were freed are used first, and only for the values that have the same size.
+        let words = [[6_u64; 2], [7; 2]].map(|value| kmalloc.new_box(value).unwrap());
+        let bytes = [8_u8, 9, 10].map(|value| kmalloc.new_box(value).unwrap());
+        assert!(word_addrs.iter().rev().eq(&words.each_ref().map(addr)));
+        assert!(byte_addrs.iter().rev().eq(&bytes.each_ref().map(addr)));
+        assert_eq!(kmalloc.offset, offset);
+
+        assert_eq!(words.map(|kbox| *kbox), [[6; 2], [7; 2]]);
+        assert_eq!(bytes.map(|kbox| *kbox), [8, 9, 10]);
+
+        // There aren't any free blocks left.
+        let _ = kmalloc.new_box(11_u8).unwrap();
+        assert_eq!(kmalloc.offset, offset + 8);
+    }
+
+    /// The free blocks are only aligned to 8 bytes.
+    #[test]
+    fn test_free_blocks_are_aligned() {
+        #[repr(align(32))]
+        struct Aligned(#[expect(unused)] u8);
+
+        let mut mem = vec![0_u64; 64];
+        let start = (mem.as_mut_ptr() as usize).next_multiple_of(32);
+        let mut kmalloc = KMalloc::new(start, start + 256);
+
+        // `NonZero<Aligned>` needs 64 bytes, the same as `NonZero<[u64; 7]>`.
+        let _ = kmalloc.new_box(0_u8).unwrap();
+        let words = kmalloc.new_box([1_u64; 7]).unwrap();
+        assert_ne!(addr(&words) % 32, 0);
+        kmalloc.free_box(words);
+
+        let aligned = kmalloc.new_box(Aligned(2)).unwrap();
+        assert_eq!(addr(&aligned) % 32, 0);
+    }
+
+    /// Allocating a block again shouldn't drop what it contained before.
+    #[test]
+    fn test_free_blocks_are_zeroed() {
+        let mut mem = vec![0_u64; 64];
+        let start = mem.as_mut_ptr() as usize;
+        let mut kmalloc = KMalloc::new(start, start + 512);
+
+        // Once they are freed, both words of the last block (the link to the other block, and `count`) are
+        // valid addresses, so it looks like a `KRc`.
+        let count = &*kmalloc.alloc(KCell::new(1000_usize)).unwrap();
+        let rc = kmalloc.new_rc(1_u8).unwrap();
+        let blocks = [(); 2].map(|_| kmalloc.new_box([&raw const *count as usize]).unwrap());
+        for kbox in blocks {
+            kmalloc.free_box(kbox);
+        }
+
+        let offset = kmalloc.offset;
+        let _rc = kmalloc.new_box(rc).unwrap();
+        assert_eq!(kmalloc.offset, offset, "the block wasn't used again");
+        assert_eq!(count.get(), &1000);
     }
 }

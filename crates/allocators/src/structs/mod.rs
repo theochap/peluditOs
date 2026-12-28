@@ -1,3 +1,4 @@
+pub mod free_list;
 pub mod kbox;
 pub mod kcell;
 pub mod kdeque;

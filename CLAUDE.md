@@ -69,7 +69,8 @@ The allocator system (`crates/allocators`) implements a hierarchical memory mana
 
 #### Core Allocator Types
 - **KMalloc** (`kmalloc.rs`): Bootstrap bump allocator for initial kernel heap setup
-- **KBox** (`kbox.rs`): Owned smart pointer for heap-allocated values (kernel equivalent of Box)
+- **KBox** (`kbox.rs`): Owned smart pointer for heap-allocated values (kernel equivalent of Box). Dropping it leaks its memory, use `KMalloc::free_box`
+- **FreeList** (`free_list.rs`): Intrusive list of freed blocks. `KMalloc` has one for each block size, up to 128 bytes
 - **KArc** (`karc.rs`): Reference-counted smart pointer for shared ownership
 - **KStack** (`kstack.rs`): Stack-based collection for kernel use
 

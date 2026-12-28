@@ -96,7 +96,7 @@ impl<const SIZE: usize> BuddyAllocator<SIZE> {
 
             // We have no more physical memory available in the current physical memory zone.
             // Discard it and move on to the start of the next one.
-            self.memmap.pop();
+            self.memmap.pop(kbox_maker);
             self.memmap_cursor = 0;
         };
 
