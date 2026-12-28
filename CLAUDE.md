@@ -82,7 +82,12 @@ The allocator system (`crates/allocators`) implements a hierarchical memory mana
   - Both sides are stored inside of the zone, so splitting doesn't allocate memory. The smallest zones contain 64 cells and use one bit for each (`MemCells64`), so a 2MB zone takes 96 bytes
 - **Frame** (`physical_alloc/frame.rs`): Owned physical memory returned by `BuddyAllocator::alloc`. It has to be given back to `free`, so double frees and wrong sizes don't compile
 - **Heap** (`heap.rs`): General purpose heap on top of the buddy allocator, for sizes that are only known at runtime. Uses free lists of blocks for the sizes up to 2KB
+- **FrameAllocator** (`physical_alloc/frame.rs`): Interface of the buddy allocator, used by the page tables
 - **MemoryMap** (`physical_alloc/memmap.rs`): Tracks available/reserved physical memory regions
+
+#### Page Tables (`address_translator`)
+- **VirtualMemTable** / **VirtualMemCell** (`virtual_mem_table.rs`): Recursive page tables, in the format used by the CPU. The `X86P4` to `X86P1` types are in `x86_types.rs`
+- **AddressSpace** (`mod.rs`): Maps and unmaps 4KB (`MemCell`) and 2MB (`MemZone512`) frames. The kernel uses it through `memory::map` and `memory::unmap`, in `memory::VIRTUAL_MEMORY`
 
 #### Testing Strategy
 The allocator crate uses conditional compilation for testing:
@@ -101,4 +106,4 @@ The allocator crate uses conditional compilation for testing:
 - Target triple: `x86_64-unknown-none` (bare metal, no OS)
 - Bootloader: Limine with multiboot2 protocol
 - Image format: ISO with both BIOS and UEFI support
-- Virtual memory: 4-level paging, the first GiB of physical memory is mapped at `KERNEL_VMA` with 2MB pages. Use `memory::phys_to_virt` to access a physical address
+- Virtual memory: 4-level paging, the first GiB of physical memory is mapped at `KERNEL_VMA` with 2MB pages. Use `memory::phys_to_virt` to access a physical address. Other pages can be mapped in `memory::VIRTUAL_MEMORY`

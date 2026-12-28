@@ -7,17 +7,21 @@
 //! kernel followed by the bootstrap allocator, which holds the data structures of the buddy allocator. The rest
 //! of the zone is given to the buddy allocator.
 //!
+//! The kernel can also map pages in [`VIRTUAL_MEMORY`], see [`map`].
+//!
 //! The types of the `alloc` crate (`String`, `Vec`, `Box`...) can be used after calling [`init`].
 
 use alloc::{boxed::Box, string::String, vec::Vec};
 use core::{
     alloc::{GlobalAlloc, Layout},
+    arch::asm,
     fmt::Write,
     ops::Range,
     ptr::{self, NonNull},
 };
 
 use pelu_alloc::{
+    address_translator::{AddressSpace, AddressTranslationError, MapError, Page, PageFlags},
     heap::Heap,
     physical_alloc::{
         buddy::{BuddyAllocator, BuddyAllocatorError},
@@ -38,6 +42,9 @@ const MAPPED_MEMORY: usize = 1 << 30;
 const PAGE_SIZE: usize = <MemCell as MemZoneExt>::SIZE;
 /// The physical memory that contains the kernel and the bootstrap allocator.
 const KERNEL_ZONE: Range<usize> = 2 << 20..4 << 20;
+/// The virtual memory in which the kernel can map pages. This is the second to last entry of the P4 table, the last
+/// one maps the kernel.
+pub const VIRTUAL_MEMORY: Range<usize> = 0xffff_ff00_0000_0000..0xffff_ff80_0000_0000;
 
 unsafe extern "C" {
     /// The end of the kernel, defined in `link.ld`.
@@ -47,6 +54,7 @@ unsafe extern "C" {
 struct Memory {
     buddy_allocator: BuddyAllocator,
     heap: Heap,
+    address_space: AddressSpace,
 }
 
 static MEMORY: Mutex<Option<Memory>> = Mutex::new(None);
@@ -190,10 +198,31 @@ pub unsafe fn init(multiboot_info: usize) {
             .expect("the kernel zone isn't reserved");
     }
 
+    // SAFETY: the tables were created by `boot/paging.s`, and they only map the kernel.
+    let address_space =
+        unsafe { AddressSpace::new(p4_table_addr(), KERNEL_VMA, VIRTUAL_MEMORY, flush_tlb) };
+
     *MEMORY.lock() = Some(Memory {
         buddy_allocator,
         heap: Heap::new(KERNEL_VMA),
+        address_space,
     });
+}
+
+/// Returns the physical address of the P4 table that the CPU is using.
+fn p4_table_addr() -> usize {
+    let cr3: usize;
+    // SAFETY: this only reads a register.
+    unsafe { asm!("mov {}, cr3", out(reg) cr3, options(nomem, nostack, preserves_flags)) };
+    // The first bits are flags.
+    cr3 & !(PAGE_SIZE - 1)
+}
+
+/// Removes a virtual address from the TLB. The CPU will read the page tables again the next time it's used.
+fn flush_tlb(virt_addr: usize) {
+    // SAFETY: this doesn't change what is mapped. The compiler assumes that this accesses the memory, so it writes the
+    // page tables before this.
+    unsafe { asm!("invlpg [{}]", in(reg) virt_addr, options(nostack, preserves_flags)) };
 }
 
 /// Allocates a zone of physical memory.
@@ -217,6 +246,39 @@ pub fn free<Zone: MemZoneExt>(frame: Frame<Zone>) {
         .buddy_allocator
         .free(frame)
         .expect("the frame wasn't allocated by the buddy allocator");
+}
+
+/// Maps a page in [`VIRTUAL_MEMORY`]. The frame is returned if there is an error.
+pub fn map<P: Page>(
+    virt_addr: usize,
+    frame: Frame<P>,
+    flags: PageFlags,
+) -> Result<(), (MapError, Frame<P>)> {
+    let mut memory = MEMORY.lock();
+    let memory = memory.as_mut().expect("the memory isn't initialized");
+    memory
+        .address_space
+        .map(&mut memory.buddy_allocator, virt_addr, frame, flags)
+}
+
+/// Unmaps a page that was mapped with [`map`], and returns its physical memory.
+///
+/// # Safety
+/// Nothing can use the memory of the page anymore.
+pub unsafe fn unmap<P: Page>(virt_addr: usize) -> Result<Frame<P>, MapError> {
+    let mut memory = MEMORY.lock();
+    let memory = memory.as_mut().expect("the memory isn't initialized");
+    unsafe { memory.address_space.unmap(virt_addr) }
+}
+
+/// Translates a virtual address into a physical address.
+pub fn translate(virt_addr: usize) -> Result<usize, AddressTranslationError> {
+    MEMORY
+        .lock()
+        .as_ref()
+        .expect("the memory isn't initialized")
+        .address_space
+        .translate(virt_addr)
 }
 
 /// Checks that we can allocate, access and free physical memory.
@@ -300,4 +362,52 @@ pub fn heap_self_test() {
     let addr = &raw const *boxed;
     drop(boxed);
     assert_eq!(&raw const *Box::new(0_u64), addr);
+}
+
+/// Checks that we can change the page tables.
+pub fn paging_self_test() {
+    // Get two pages that aren't next to each other.
+    let [first, unused, second] = [(); 3].map(|_| alloc::<MemCell>().unwrap());
+    free(unused);
+    let phys_addrs = [first.addr(), second.addr()];
+
+    // Map them next to each other, and use them as a single array.
+    let virt_addr = VIRTUAL_MEMORY.start;
+    map(virt_addr, first, PageFlags::READ_WRITE).unwrap();
+    map(virt_addr + PAGE_SIZE, second, PageFlags::READ_WRITE).unwrap();
+    kprintln!(
+        "Mapped the pages {:#x} and {:#x} at {virt_addr:#x}",
+        phys_addrs[0],
+        phys_addrs[1]
+    );
+
+    const WORDS_PER_PAGE: usize = PAGE_SIZE / size_of::<usize>();
+    for i in 0..2 * WORDS_PER_PAGE {
+        // SAFETY: both pages are mapped, and nothing else uses them.
+        unsafe { (virt_addr as *mut usize).add(i).write_volatile(i) };
+    }
+
+    // The values should be in the physical pages.
+    for i in 0..2 * WORDS_PER_PAGE {
+        let phys_addr = phys_addrs[i / WORDS_PER_PAGE] + i % WORDS_PER_PAGE * size_of::<usize>();
+        assert_eq!(translate(virt_addr + i * size_of::<usize>()), Ok(phys_addr));
+        // SAFETY: same as above.
+        let value = unsafe { phys_to_virt(phys_addr).cast::<usize>().read_volatile() };
+        assert_eq!(value, i);
+    }
+
+    for (i, phys_addr) in phys_addrs.into_iter().enumerate() {
+        // SAFETY: we don't use the pages anymore.
+        let frame = unsafe { unmap::<MemCell>(virt_addr + i * PAGE_SIZE) }.unwrap();
+        assert_eq!(frame.addr(), phys_addr);
+        free(frame);
+    }
+    assert!(translate(virt_addr).is_err());
+
+    // The kernel isn't in the memory that we can change.
+    assert_eq!(translate(KERNEL_VMA + 0x1234), Ok(0x1234));
+    assert_eq!(
+        unsafe { unmap::<MemZone512>(KERNEL_VMA) },
+        Err(MapError::InvalidAddress)
+    );
 }

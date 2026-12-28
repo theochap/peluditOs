@@ -34,14 +34,15 @@
     cmp $0x80000000, %eax
     jl .not_supported_extended_cpuid
 
-    // Check if the long mode is supported
+    // Check if the long mode (bit 29) and the non-executable pages (bit 20) are supported
     movl $0x80000001, %eax
     movl $0, %ecx
     cpuid
-    shrl $29, %edx
-    andl $1, %edx
+    andl $((1 << 29) | (1 << 20)), %edx
+    cmpl $((1 << 29) | (1 << 20)), %edx
+    jne .not_supported_extended_cpuid
 
-    movl %edx, %eax
+    movl $1, %eax
     ret
 
     .not_supported_extended_cpuid:
@@ -85,8 +86,8 @@ check_cpuid:
 cpuid_failed_string:
     .asciz "CPUID instruction is not supported"
 cpuid_extended_failed_string:
-    .asciz "CPUID extended instruction set with long mode is not supported"
+    .asciz "Long mode or non-executable pages are not supported"
 cpuid_supported_string:
     .asciz "CPUID instruction is supported"
 cpuid_extended_supported_string:
-    .asciz "CPUID extended instruction set with long mode is supported"
+    .asciz "Long mode and non-executable pages are supported"

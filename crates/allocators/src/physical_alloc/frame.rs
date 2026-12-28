@@ -1,5 +1,17 @@
 use core::marker::PhantomData;
 
+use crate::physical_alloc::{
+    buddy::BuddyAllocatorError,
+    memzone::{DEFAULT_MEM_CELL_SIZE, MemZoneExt},
+};
+
+/// An allocator of physical memory. This is the interface of the buddy allocator.
+pub trait FrameAllocator<const BASE: usize = DEFAULT_MEM_CELL_SIZE> {
+    fn alloc<T: MemZoneExt<BASE>>(&mut self) -> Result<Frame<T>, BuddyAllocatorError>;
+
+    fn free<T: MemZoneExt<BASE>>(&mut self, frame: Frame<T>) -> Result<(), BuddyAllocatorError>;
+}
+
 /// Physical memory that was allocated by the buddy allocator. `T` is the type of the memzone it uses.
 ///
 /// This owns the memory, so it can't be copied. The memory is leaked if the frame is dropped without being freed.

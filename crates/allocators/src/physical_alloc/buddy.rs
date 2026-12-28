@@ -3,7 +3,7 @@ use core::ops::Range;
 use crate::{
     kmalloc::{Error, KMalloc},
     physical_alloc::{
-        frame::Frame,
+        frame::{Frame, FrameAllocator},
         memmap::{MemoryMap, MemoryMapEntry, MemoryMapKind},
         memzone::{
             DEFAULT_MEM_CELL_SIZE, FreeError, MemCell, MemZone, MemZone2, MemZone4, MemZone8,
@@ -181,5 +181,15 @@ impl<const SIZE: usize> BuddyAllocator<SIZE> {
         size: usize,
     ) -> Result<(), BuddyAllocatorError> {
         unsafe { match_size!(size, self.free_addr(addr)) }
+    }
+}
+
+impl<const SIZE: usize> FrameAllocator<SIZE> for BuddyAllocator<SIZE> {
+    fn alloc<T: MemZoneExt<SIZE>>(&mut self) -> Result<Frame<T>, BuddyAllocatorError> {
+        BuddyAllocator::alloc(self)
+    }
+
+    fn free<T: MemZoneExt<SIZE>>(&mut self, frame: Frame<T>) -> Result<(), BuddyAllocatorError> {
+        BuddyAllocator::free(self, frame)
     }
 }
