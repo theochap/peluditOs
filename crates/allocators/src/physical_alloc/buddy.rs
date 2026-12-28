@@ -1,11 +1,13 @@
+use core::ptr;
+
 use crate::{
     kmalloc::{Error, KMalloc},
     kstack::KStack,
     physical_alloc::{
         memmap::{MemoryMap, MemoryMapEntry, MemoryMapKind},
         memzone::{
-            AllocError, DEFAULT_MEM_CELL_SIZE, ErrorTypeExt, FreeError, MemZone, MemZone512,
-            MemZoneExt,
+            AllocError, DEFAULT_MEM_CELL_SIZE, ErrorTypeExt, FreeError, MemCell, MemZone,
+            MemZone512, MemZoneExt,
         },
     },
 };
@@ -40,6 +42,13 @@ pub enum BuddyAllocatorError {
 
 impl<const SIZE: usize> BuddyAllocator<SIZE> {
     const PAGE_SIZE: usize = MemZone512::<SIZE>::SIZE;
+
+    /// The amount of memory that the bootstrap allocator needs to have before an allocation or a free.
+    ///
+    /// Splitting a 2MB zone down to a single cell takes 400 bytes, and adding a new zone takes 40 bytes.
+    /// We may have to do it twice before getting more memory: once for the caller, once in
+    /// [`Self::refill_bootstrap_allocator`].
+    pub(crate) const BOOTSTRAP_RESERVE: usize = 1024;
 
     pub fn new(kbox_maker: &mut KMalloc, memmap: MemoryMap) -> Result<Self, Error> {
         let Some(memmap_head) = memmap.head() else {
@@ -115,6 +124,38 @@ impl<const SIZE: usize> BuddyAllocator<SIZE> {
         self.memmap_cursor += Self::PAGE_SIZE;
 
         Ok(())
+    }
+
+    /// Gives some physical memory to the bootstrap allocator if it's running out of memory.
+    ///
+    /// This has to be called before [`Self::alloc`] and [`Self::free`], which both need memory to split
+    /// the zones. If there isn't any physical memory left they can still succeed, so this isn't an error.
+    ///
+    /// `phys_to_virt` returns the address at which a physical address can be accessed.
+    pub fn refill_bootstrap_allocator(
+        &mut self,
+        kbox_maker: &mut KMalloc,
+        phys_to_virt: impl Fn(usize) -> *mut u8,
+    ) {
+        if kbox_maker.remaining() >= Self::BOOTSTRAP_RESERVE {
+            return;
+        }
+
+        // If there are no free zones left, use a single page. The bootstrap allocator never gives its memory
+        // back, so the zone that contains the page can't be merged anymore. That's why we try to use a full
+        // zone first.
+        let (phys_addr, size) = if let Ok(addr) = self.alloc::<MemZone512<SIZE>>(kbox_maker) {
+            (addr, Self::PAGE_SIZE)
+        } else if let Ok(addr) = self.alloc::<MemCell<SIZE>>(kbox_maker) {
+            (addr, SIZE)
+        } else {
+            return;
+        };
+
+        // The bootstrap allocator drops the previous value of the memory it initializes, so it has to be zeroed.
+        let start = phys_to_virt(phys_addr);
+        unsafe { ptr::write_bytes(start, 0, size) };
+        kbox_maker.grow(start as usize, start as usize + size);
     }
 
     /// Allocates a memzone with the buddy allocator.

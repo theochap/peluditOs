@@ -79,6 +79,7 @@ The allocator system (`crates/allocators`) implements a hierarchical memory mana
 - **MemZone** (`physical_alloc/memzone.rs`): Hierarchical memory zones from 4KB to 2MB
   - Uses recursive type system: MemZone4K -> MemZone8K -> ... -> MemZone2M
   - Each zone can be split into two smaller zones or consolidated
+- **Bookkeeping memory**: The zones are stored in `KMalloc`. Call `BuddyAllocator::refill_bootstrap_allocator` before `alloc` and `free`, to give it more physical memory when it runs out
 - **MemoryMap** (`physical_alloc/memmap.rs`): Tracks available/reserved physical memory regions
 
 #### Testing Strategy

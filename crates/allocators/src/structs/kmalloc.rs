@@ -38,6 +38,21 @@ impl KMalloc {
         }
     }
 
+    /// The amount of memory left in the allocation space, without the blocks that were freed.
+    pub fn remaining(&self) -> usize {
+        self.end_addr - self.start_addr - self.offset
+    }
+
+    /// Replaces the allocation space, once there isn't enough memory left in the current one.
+    ///
+    /// What was allocated stays valid, and the blocks that were freed can still be used. The memory
+    /// remaining in the previous allocation space is lost.
+    pub fn grow(&mut self, start_addr: usize, end_addr: usize) {
+        self.start_addr = start_addr;
+        self.offset = 0;
+        self.end_addr = end_addr;
+    }
+
     /// Reserves memory at the end of the allocation space, and returns its address.
     #[inline(always)]
     fn bump(&mut self, size: usize, align: usize) -> Result<usize, Error> {
@@ -253,5 +268,22 @@ mod tests {
         let _rc = kmalloc.new_box(rc).unwrap();
         assert_eq!(kmalloc.offset, offset, "the block wasn't used again");
         assert_eq!(count.get(), &1000);
+    }
+
+    #[test]
+    fn test_grow() {
+        let mut mem = vec![0_u64; 4];
+        let start = mem.as_mut_ptr() as usize;
+        let mut kmalloc = KMalloc::new(start, start + 16);
+
+        let first = kmalloc.new_box(1_u8).unwrap();
+        let second = kmalloc.new_box(2_u8).unwrap();
+        assert_eq!(kmalloc.remaining(), 0);
+        assert_eq!(kmalloc.new_box(3_u8), Err(Error::OutOfMemory));
+
+        kmalloc.grow(start + 16, start + 32);
+        assert_eq!(kmalloc.remaining(), 16);
+        let third = kmalloc.new_box(3_u8).unwrap();
+        assert_eq!([*first, *second, *third], [1, 2, 3]);
     }
 }
