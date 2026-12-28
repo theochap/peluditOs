@@ -1,27 +1,32 @@
 //! Physical memory and heap of the kernel.
 //!
-//! The first GiB of physical memory is mapped at [`KERNEL_VMA`], see `boot/paging.s`. We don't use the
-//! memory after that for now, since the kernel can't access it.
+//! The virtual memory of the kernel is split in three parts:
+//! - [`DIRECT_MAP`] contains all of the usable physical memory, see [`phys_to_virt`].
+//! - [`VIRTUAL_MEMORY`] is used to map pages, see [`map`].
+//! - [`KERNEL_VMA`] contains the kernel and the VGA buffer. `boot/paging.s` maps the first GiB of physical
+//!   memory there, and [`init`] only keeps the first 4MiB.
 //!
 //! The kernel is loaded at 2MiB. The first zone of the buddy allocator, from 2MiB to 4MiB, contains the
-//! kernel followed by the bootstrap allocator, which holds the data structures of the buddy allocator. The rest
-//! of the zone is given to the buddy allocator.
+//! kernel followed by the bootstrap allocator, which holds the page tables of the direct map. The rest of
+//! the zone is given to the buddy allocator.
 //!
 //! The types of the `alloc` crate (`String`, `Vec`, `Box`...) can be used after calling [`init`].
 
 use alloc::{boxed::Box, string::String, vec::Vec};
 use core::{
     alloc::{GlobalAlloc, Layout},
+    arch::asm,
     fmt::Write,
     ops::Range,
     ptr::{self, NonNull},
 };
 
 use pelu_alloc::{
+    address_translator::{AddressSpace, AddressTranslationError, MapError, Page, PageFlags},
     heap::Heap,
     physical_alloc::{
         buddy::{BuddyAllocator, BuddyAllocatorError},
-        frame::Frame,
+        frame::{Frame, FrameAllocator},
         memmap::{MemoryMap, MemoryMapEntry, MemoryMapKind},
         memzone::{MemCell, MemZone512, MemZoneExt},
     },
@@ -31,13 +36,48 @@ use pelu_graphics::kprintln;
 use pelu_multiboot::MultibootInfo;
 use spin::Mutex;
 
-/// The virtual address at which the physical memory is mapped. Has to match `link.ld`.
+const GIB: usize = 1 << 30;
+
+/// The maximum amount of physical memory that the kernel can use, which has to be a power of two. The rest is ignored.
+///
+/// This can be changed to support bigger computers. It only reserves virtual addresses: [`DIRECT_MAP`] and
+/// [`VIRTUAL_MEMORY`] both have this size.
+const MAX_PHYSICAL_MEMORY: usize = 256 * GIB;
+
+/// The virtual address at which the kernel is mapped. Has to match `link.ld`.
 const KERNEL_VMA: usize = 0xffff_ffff_8000_0000;
-/// The amount of physical memory that is mapped at `KERNEL_VMA`. Has to match `boot/paging.s`.
-const MAPPED_MEMORY: usize = 1 << 30;
-const PAGE_SIZE: usize = <MemCell as MemZoneExt>::SIZE;
+/// The amount of physical memory that is mapped at `KERNEL_VMA` during the boot. Has to match `boot/paging.s`.
+const BOOT_MAPPED_MEMORY: usize = GIB;
 /// The physical memory that contains the kernel and the bootstrap allocator.
 const KERNEL_ZONE: Range<usize> = 2 << 20..4 << 20;
+
+/// The first address of the last entry of the P4 table, which maps the kernel. The other mappings are before it.
+const MAPPINGS_END: usize = 0xffff_ff80_0000_0000;
+/// The virtual memory in which the physical memory is mapped.
+const DIRECT_MAP: Range<usize> =
+    MAPPINGS_END - 2 * MAX_PHYSICAL_MEMORY..MAPPINGS_END - MAX_PHYSICAL_MEMORY;
+/// The virtual memory in which the kernel can map pages.
+pub const VIRTUAL_MEMORY: Range<usize> = DIRECT_MAP.end..MAPPINGS_END;
+
+/// The first address of the second half of the virtual memory. The first half is for the user programs.
+const KERNEL_HALF_START: usize = 0xffff_8000_0000_0000;
+const _: () = {
+    assert!(
+        MAX_PHYSICAL_MEMORY.is_power_of_two(),
+        "MAX_PHYSICAL_MEMORY has to be a power of two"
+    );
+    assert!(
+        MAX_PHYSICAL_MEMORY >= BOOT_MAPPED_MEMORY,
+        "MAX_PHYSICAL_MEMORY has to be at least 1GiB"
+    );
+    assert!(
+        MAX_PHYSICAL_MEMORY <= (MAPPINGS_END - KERNEL_HALF_START) / 2,
+        "MAX_PHYSICAL_MEMORY is too big for the kernel half of the virtual memory"
+    );
+};
+
+const PAGE_SIZE: usize = <MemCell as MemZoneExt>::SIZE;
+const LARGE_PAGE_SIZE: usize = <MemZone512 as MemZoneExt>::SIZE;
 
 unsafe extern "C" {
     /// The end of the kernel, defined in `link.ld`.
@@ -47,6 +87,7 @@ unsafe extern "C" {
 struct Memory {
     buddy_allocator: BuddyAllocator,
     heap: Heap,
+    address_space: AddressSpace,
 }
 
 static MEMORY: Mutex<Option<Memory>> = Mutex::new(None);
@@ -100,13 +141,13 @@ unsafe impl GlobalAlloc for KernelAllocator {
     }
 }
 
-/// Returns the address at which the kernel can access the given physical address.
+/// Returns the address at which the kernel can access the given physical address, which has to be in usable memory.
 pub fn phys_to_virt(phys_addr: usize) -> *mut u8 {
     assert!(
-        phys_addr < MAPPED_MEMORY,
+        phys_addr < MAX_PHYSICAL_MEMORY,
         "physical address {phys_addr:#x} isn't mapped"
     );
-    (KERNEL_VMA + phys_addr) as *mut u8
+    (DIRECT_MAP.start + phys_addr) as *mut u8
 }
 
 /// Initializes the physical memory allocator and the heap with the memory map from the bootloader.
@@ -115,15 +156,39 @@ pub fn phys_to_virt(phys_addr: usize) -> *mut u8 {
 /// `multiboot_info` has to be the physical address of the multiboot2 information. This function has to
 /// be called only once, since it overwrites the memory between the end of the kernel and 4MiB.
 pub unsafe fn init(multiboot_info: usize) {
-    let info = unsafe { MultibootInfo::from_ptr(phys_to_virt(multiboot_info)) }
+    assert!(
+        multiboot_info < BOOT_MAPPED_MEMORY,
+        "the multiboot information isn't mapped"
+    );
+    let info = unsafe { MultibootInfo::from_ptr((KERNEL_VMA + multiboot_info) as *const u8) }
         .expect("invalid multiboot information");
     let regions = info
         .memory_map()
-        .expect("the bootloader didn't provide a memory map");
+        .expect("the bootloader didn't provide a memory map")
+        .filter(|region| region.usable)
+        .map(|region| {
+            let start = region.base_addr as usize;
+            start..start.saturating_add(region.length as usize)
+        });
+
+    kprintln!("Usable memory:");
+    for region in regions.clone() {
+        let size = (region.end - region.start) / 1024;
+        kprintln!(
+            "  {:#011x} - {:#011x} ({size} KiB)",
+            region.start,
+            region.end
+        );
+    }
+
+    // We can only use the memory that fits in the direct map.
+    let regions = regions
+        .map(|region| region.start..region.end.min(MAX_PHYSICAL_MEMORY))
+        .filter(|region| !region.is_empty());
 
     // The bootstrap allocator uses the memory between the end of the kernel and the end of its zone.
     let heap_start = &raw const __kernel_end as usize;
-    let heap_end = phys_to_virt(KERNEL_ZONE.end) as usize;
+    let heap_end = KERNEL_VMA + KERNEL_ZONE.end;
     assert!(heap_start < heap_end, "the kernel is too big");
 
     let info_range = info.as_bytes().as_ptr_range();
@@ -136,33 +201,182 @@ pub unsafe fn init(multiboot_info: usize) {
     unsafe { ptr::write_bytes(heap_start as *mut u8, 0, heap_end - heap_start) };
     let mut kmalloc = KMalloc::new(heap_start, heap_end);
 
-    let mut memmap = MemoryMap::default();
-    let mut kernel_region = None;
+    let zones = zones_memory(regions.clone());
 
-    kprintln!("Usable memory:");
-    for region in regions.filter(|region| region.usable) {
-        let base_addr = region.base_addr as usize;
-        let end_addr = base_addr.saturating_add(region.length as usize);
-        kprintln!(
-            "  {base_addr:#011x} - {end_addr:#011x} ({} KiB)",
-            region.length / 1024
+    // SAFETY: the tables were created by `boot/paging.s`, and they only map the kernel. The new ones come from the
+    // bootstrap allocator. All of them are mapped at `KERNEL_VMA`.
+    let mut address_space =
+        unsafe { AddressSpace::new(p4_table_addr(), KERNEL_VMA, VIRTUAL_MEMORY, flush_tlb) };
+
+    // The buddy allocator needs the direct map, and the direct map needs memory for its page tables. Start with what is
+    // needed to create the buddy allocator: the memory of its zones, and the first GiB for the next page tables.
+    let mut bootstrap_frames = BootstrapFrames(&mut kmalloc);
+    map_physical_memory(&mut address_space, &mut bootstrap_frames, zones.clone());
+    for region in regions.clone() {
+        let end = region.end.min(BOOT_MAPPED_MEMORY);
+        map_physical_memory(&mut address_space, &mut bootstrap_frames, region.start..end);
+    }
+
+    // SAFETY: same as above. The tables are in the kernel zone, which is now in the direct map.
+    let mut address_space =
+        unsafe { AddressSpace::new(p4_table_addr(), DIRECT_MAP.start, VIRTUAL_MEMORY, flush_tlb) };
+
+    // SAFETY: we only call this once, and `zones` is in the direct map.
+    let mut buddy_allocator =
+        unsafe { create_buddy_allocator(&mut kmalloc, regions.clone(), zones) };
+
+    // The bootstrap allocator isn't needed anymore, so give the pages it didn't use to the buddy allocator.
+    let unused_start = KERNEL_ZONE.end - kmalloc.remaining();
+    for page in (unused_start.next_multiple_of(PAGE_SIZE)..KERNEL_ZONE.end).step_by(PAGE_SIZE) {
+        // SAFETY: the page is in the zone that was reserved for the kernel, and nothing uses it.
+        buddy_allocator
+            .free(unsafe { Frame::<MemCell>::from_addr(page) })
+            .expect("the kernel zone isn't reserved");
+    }
+
+    // Map the rest of the physical memory.
+    for region in regions {
+        map_physical_memory(
+            &mut address_space,
+            &mut LowFrames(&mut buddy_allocator),
+            region,
         );
+    }
 
-        if base_addr >= MAPPED_MEMORY {
-            continue;
+    // From now on, the memory after the kernel is only accessed through the direct map.
+    for phys_addr in (KERNEL_ZONE.end..BOOT_MAPPED_MEMORY).step_by(LARGE_PAGE_SIZE) {
+        // SAFETY: the kernel ends before this, and we don't need the multiboot information anymore.
+        unsafe { address_space.unmap_unowned::<MemZone512>(KERNEL_VMA + phys_addr) }
+            .expect("the physical memory wasn't mapped during the boot");
+    }
+
+    *MEMORY.lock() = Some(Memory {
+        buddy_allocator,
+        heap: Heap::new(DIRECT_MAP.start),
+        address_space,
+    });
+}
+
+/// Creates the page tables before the buddy allocator is ready, in the memory of the bootstrap allocator.
+struct BootstrapFrames<'a>(&'a mut KMalloc);
+
+impl FrameAllocator for BootstrapFrames<'_> {
+    fn alloc<Zone: MemZoneExt>(&mut self) -> Result<Frame<Zone>, BuddyAllocatorError> {
+        #[repr(align(4096))]
+        struct AlignedPage(#[expect(unused)] [u8; PAGE_SIZE]);
+
+        if Zone::SIZE != PAGE_SIZE {
+            return Err(BuddyAllocatorError::SizeInvalid);
         }
 
+        let page = self
+            .0
+            .reserve_array::<AlignedPage>(1)
+            .map_err(|_| BuddyAllocatorError::OutOfPhysicalMemoryPages)?;
+        // SAFETY: the bootstrap allocator won't use this memory again.
+        Ok(unsafe { Frame::from_addr(page.as_ptr() as usize - KERNEL_VMA) })
+    }
+
+    fn free<Zone: MemZoneExt>(&mut self, _frame: Frame<Zone>) -> Result<(), BuddyAllocatorError> {
+        // Creating the direct map doesn't free anything, so we don't have to use the memory again.
+        Ok(())
+    }
+}
+
+/// Creates the page tables while most of the physical memory isn't mapped yet.
+///
+/// The buddy allocator uses the first addresses that are free, so this only fails if the first GiB is full. Each GiB of
+/// physical memory only needs one page.
+struct LowFrames<'a>(&'a mut BuddyAllocator);
+
+impl FrameAllocator for LowFrames<'_> {
+    fn alloc<Zone: MemZoneExt>(&mut self) -> Result<Frame<Zone>, BuddyAllocatorError> {
+        let frame = self.0.alloc::<Zone>()?;
+        if frame.addr() + Zone::SIZE > BOOT_MAPPED_MEMORY {
+            self.0.free(frame)?;
+            return Err(BuddyAllocatorError::OutOfPhysicalMemoryPages);
+        }
+        Ok(frame)
+    }
+
+    fn free<Zone: MemZoneExt>(&mut self, frame: Frame<Zone>) -> Result<(), BuddyAllocatorError> {
+        self.0.free(frame)
+    }
+}
+
+/// Maps physical memory in [`DIRECT_MAP`], if it isn't already mapped.
+fn map_physical_memory(
+    address_space: &mut AddressSpace,
+    allocator: &mut impl FrameAllocator,
+    memory: Range<usize>,
+) {
+    let start = memory.start - memory.start % LARGE_PAGE_SIZE;
+    for phys_addr in (start..memory.end).step_by(LARGE_PAGE_SIZE) {
+        // SAFETY: the direct map isn't used for anything else.
+        let result = unsafe {
+            address_space.map_unowned::<MemZone512>(
+                allocator,
+                DIRECT_MAP.start + phys_addr,
+                phys_addr,
+                PageFlags::READ_WRITE,
+            )
+        };
+        match result {
+            Ok(()) | Err(MapError::AlreadyMapped) => {}
+            Err(error) => panic!("cannot map the physical memory: {error:?}"),
+        }
+    }
+}
+
+/// Returns the physical memory to use for the state of the zones of the buddy allocator. This is at the end of the
+/// biggest region.
+fn zones_memory(regions: impl Iterator<Item = Range<usize>> + Clone) -> Range<usize> {
+    let memory_end = regions.clone().map(|region| region.end).max();
+    let biggest_region = regions
+        .max_by_key(|region| region.end - region.start)
+        .expect("there is no usable memory");
+
+    // This often fits in the memory after the last 2MiB zone of the region, which we can't use for something else.
+    let num_zones = memory_end.unwrap_or(0).div_ceil(LARGE_PAGE_SIZE);
+    let end = biggest_region.end - biggest_region.end % PAGE_SIZE;
+    let size = (num_zones * size_of::<MemZone512>()).next_multiple_of(PAGE_SIZE);
+    let start = end.saturating_sub(size);
+    assert!(
+        start >= biggest_region.start.max(KERNEL_ZONE.end),
+        "there isn't enough memory for the buddy allocator"
+    );
+    start..end
+}
+
+/// Creates the buddy allocator, and stores the state of its zones in `zones`.
+///
+/// # Safety
+/// This can only be called once. `zones` has to be mapped in the direct map, and nothing else can use it.
+unsafe fn create_buddy_allocator(
+    kmalloc: &mut KMalloc,
+    regions: impl Iterator<Item = Range<usize>>,
+    zones: Range<usize>,
+) -> BuddyAllocator {
+    let mut memmap = MemoryMap::default();
+    let mut kernel_region = None;
+    for region in regions {
+        // Remove the memory of the zones from its region.
+        let end_addr = if region.contains(&zones.start) {
+            zones.start
+        } else {
+            region.end
+        };
         let entry = MemoryMapEntry {
-            base_addr,
-            length: end_addr.min(MAPPED_MEMORY) - base_addr,
+            base_addr: region.start,
+            length: end_addr - region.start,
             kind: MemoryMapKind::Usable,
         };
 
-        if base_addr <= KERNEL_ZONE.start && end_addr >= KERNEL_ZONE.end {
+        if region.start <= KERNEL_ZONE.start && end_addr >= KERNEL_ZONE.end {
             kernel_region = Some(entry);
         } else {
             memmap
-                .push(&mut kmalloc, entry)
+                .push(kmalloc, entry)
                 .expect("the memory map is too big");
         }
     }
@@ -175,25 +389,31 @@ pub unsafe fn init(multiboot_info: usize) {
         "the kernel isn't in the first zone of its memory region"
     );
     memmap
-        .push(&mut kmalloc, kernel_region)
+        .push(kmalloc, kernel_region)
         .expect("the memory map is too big");
 
-    let mut buddy_allocator =
-        BuddyAllocator::new(&mut kmalloc, memmap).expect("cannot create the buddy allocator");
+    let zones_addr = phys_to_virt(zones.start);
+    // SAFETY: the caller guarantees that we can use this memory. It isn't in the memory map of the buddy allocator.
+    unsafe { zones_addr.write_bytes(0, zones.len()) };
+    let mut zones_kmalloc = KMalloc::new(zones_addr as usize, zones_addr as usize + zones.len());
 
-    // The bootstrap allocator isn't needed anymore, so give the pages it didn't use to the buddy allocator.
-    let unused_start = KERNEL_ZONE.end - kmalloc.remaining();
-    for page in (unused_start.next_multiple_of(PAGE_SIZE)..KERNEL_ZONE.end).step_by(PAGE_SIZE) {
-        // SAFETY: the page is in the zone that was reserved for the kernel, and nothing uses it.
-        buddy_allocator
-            .free(unsafe { Frame::<MemCell>::from_addr(page) })
-            .expect("the kernel zone isn't reserved");
-    }
+    BuddyAllocator::new(&mut zones_kmalloc, memmap).expect("cannot create the buddy allocator")
+}
 
-    *MEMORY.lock() = Some(Memory {
-        buddy_allocator,
-        heap: Heap::new(KERNEL_VMA),
-    });
+/// Returns the physical address of the P4 table that the CPU is using.
+fn p4_table_addr() -> usize {
+    let cr3: usize;
+    // SAFETY: this only reads a register.
+    unsafe { asm!("mov {}, cr3", out(reg) cr3, options(nomem, nostack, preserves_flags)) };
+    // The first bits are flags.
+    cr3 & !(PAGE_SIZE - 1)
+}
+
+/// Removes a virtual address from the TLB. The CPU will read the page tables again the next time it's used.
+fn flush_tlb(virt_addr: usize) {
+    // SAFETY: this doesn't change what is mapped. The compiler assumes that this accesses the memory, so it writes the
+    // page tables before this.
+    unsafe { asm!("invlpg [{}]", in(reg) virt_addr, options(nostack, preserves_flags)) };
 }
 
 /// Allocates a zone of physical memory.
@@ -217,6 +437,39 @@ pub fn free<Zone: MemZoneExt>(frame: Frame<Zone>) {
         .buddy_allocator
         .free(frame)
         .expect("the frame wasn't allocated by the buddy allocator");
+}
+
+/// Maps a page in [`VIRTUAL_MEMORY`]. The frame is returned if there is an error.
+pub fn map<P: Page>(
+    virt_addr: usize,
+    frame: Frame<P>,
+    flags: PageFlags,
+) -> Result<(), (MapError, Frame<P>)> {
+    let mut memory = MEMORY.lock();
+    let memory = memory.as_mut().expect("the memory isn't initialized");
+    memory
+        .address_space
+        .map(&mut memory.buddy_allocator, virt_addr, frame, flags)
+}
+
+/// Unmaps a page that was mapped with [`map`], and returns its physical memory.
+///
+/// # Safety
+/// Nothing can use the memory of the page anymore.
+pub unsafe fn unmap<P: Page>(virt_addr: usize) -> Result<Frame<P>, MapError> {
+    let mut memory = MEMORY.lock();
+    let memory = memory.as_mut().expect("the memory isn't initialized");
+    unsafe { memory.address_space.unmap(virt_addr) }
+}
+
+/// Translates a virtual address into a physical address.
+pub fn translate(virt_addr: usize) -> Result<usize, AddressTranslationError> {
+    MEMORY
+        .lock()
+        .as_ref()
+        .expect("the memory isn't initialized")
+        .address_space
+        .translate(virt_addr)
 }
 
 /// Checks that we can allocate, access and free physical memory.
@@ -300,4 +553,57 @@ pub fn heap_self_test() {
     let addr = &raw const *boxed;
     drop(boxed);
     assert_eq!(&raw const *Box::new(0_u64), addr);
+}
+
+/// Checks that we can change the page tables.
+pub fn paging_self_test() {
+    // Get two pages that aren't next to each other.
+    let [first, unused, second] = [(); 3].map(|_| alloc::<MemCell>().unwrap());
+    free(unused);
+    let phys_addrs = [first.addr(), second.addr()];
+
+    // Map them next to each other, and use them as a single array.
+    let virt_addr = VIRTUAL_MEMORY.start;
+    map(virt_addr, first, PageFlags::READ_WRITE).unwrap();
+    map(virt_addr + PAGE_SIZE, second, PageFlags::READ_WRITE).unwrap();
+    kprintln!(
+        "Mapped the pages {:#x} and {:#x} at {virt_addr:#x}",
+        phys_addrs[0],
+        phys_addrs[1]
+    );
+
+    const WORDS_PER_PAGE: usize = PAGE_SIZE / size_of::<usize>();
+    for i in 0..2 * WORDS_PER_PAGE {
+        // SAFETY: both pages are mapped, and nothing else uses them.
+        unsafe { (virt_addr as *mut usize).add(i).write_volatile(i) };
+    }
+
+    // The values should be in the physical pages.
+    for i in 0..2 * WORDS_PER_PAGE {
+        let phys_addr = phys_addrs[i / WORDS_PER_PAGE] + i % WORDS_PER_PAGE * size_of::<usize>();
+        assert_eq!(translate(virt_addr + i * size_of::<usize>()), Ok(phys_addr));
+        // SAFETY: same as above.
+        let value = unsafe { phys_to_virt(phys_addr).cast::<usize>().read_volatile() };
+        assert_eq!(value, i);
+    }
+
+    for (i, phys_addr) in phys_addrs.into_iter().enumerate() {
+        // SAFETY: we don't use the pages anymore.
+        let frame = unsafe { unmap::<MemCell>(virt_addr + i * PAGE_SIZE) }.unwrap();
+        assert_eq!(frame.addr(), phys_addr);
+        free(frame);
+    }
+    assert!(translate(virt_addr).is_err());
+
+    // The direct map and the kernel aren't in the memory that we can change.
+    for start in [DIRECT_MAP.start, KERNEL_VMA] {
+        let phys_addr = KERNEL_ZONE.start + 0x1234;
+        assert_eq!(translate(start + phys_addr), Ok(phys_addr));
+        assert_eq!(
+            unsafe { unmap::<MemZone512>(start) },
+            Err(MapError::InvalidAddress)
+        );
+    }
+    // The rest of the physical memory is only in the direct map.
+    assert!(translate(KERNEL_VMA + KERNEL_ZONE.end).is_err());
 }

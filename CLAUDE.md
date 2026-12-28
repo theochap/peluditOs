@@ -61,7 +61,7 @@ cargo clippy --tests
    - Enables PAE and long mode via control registers
 4. **Higher Half** (`boot/boot/long-mode-entry.s`): Jumps to `KERNEL_VMA` (`0xffffffff80000000`), where the first GiB of physical memory is mapped, and removes the identity mapping
 5. **Kernel Entry** (`boot/src/main.rs:kmain`): Rust kernel main function
-6. **Physical Memory** (`boot/src/memory.rs`): Gives the multiboot2 memory map (parsed by `crates/multiboot`) to the buddy allocator. The kernel and the bootstrap allocator use the physical memory from 2MB to 4MB
+6. **Memory** (`boot/src/memory.rs`): Maps the physical memory in the direct map, and gives the multiboot2 memory map (parsed by `crates/multiboot`) to the buddy allocator. The kernel and the bootstrap allocator use the physical memory from 2MB to 4MB, which is all that stays mapped at `KERNEL_VMA`
 
 ### Memory Management Architecture
 
@@ -82,7 +82,12 @@ The allocator system (`crates/allocators`) implements a hierarchical memory mana
   - Both sides are stored inside of the zone, so splitting doesn't allocate memory. The smallest zones contain 64 cells and use one bit for each (`MemCells64`), so a 2MB zone takes 96 bytes
 - **Frame** (`physical_alloc/frame.rs`): Owned physical memory returned by `BuddyAllocator::alloc`. It has to be given back to `free`, so double frees and wrong sizes don't compile
 - **Heap** (`heap.rs`): General purpose heap on top of the buddy allocator, for sizes that are only known at runtime. Uses free lists of blocks for the sizes up to 2KB
+- **FrameAllocator** (`physical_alloc/frame.rs`): Interface of the buddy allocator, used by the page tables
 - **MemoryMap** (`physical_alloc/memmap.rs`): Tracks available/reserved physical memory regions
+
+#### Page Tables (`address_translator`)
+- **VirtualMemTable** / **VirtualMemCell** (`virtual_mem_table.rs`): Recursive page tables, in the format used by the CPU. The `X86P4` to `X86P1` types are in `x86_types.rs`
+- **AddressSpace** (`mod.rs`): Maps and unmaps 4KB (`MemCell`) and 2MB (`MemZone512`) frames. The kernel uses it through `memory::map` and `memory::unmap`, in `memory::VIRTUAL_MEMORY`
 
 #### Testing Strategy
 The allocator crate uses conditional compilation for testing:
@@ -101,4 +106,7 @@ The allocator crate uses conditional compilation for testing:
 - Target triple: `x86_64-unknown-none` (bare metal, no OS)
 - Bootloader: Limine with multiboot2 protocol
 - Image format: ISO with both BIOS and UEFI support
-- Virtual memory: 4-level paging, the first GiB of physical memory is mapped at `KERNEL_VMA` with 2MB pages. Use `memory::phys_to_virt` to access a physical address
+- Virtual memory, with 4-level paging. The size of the first two ranges is `MAX_PHYSICAL_MEMORY` (in `boot/src/memory.rs`), these are the addresses for 256GB:
+  - `0xffffff0000000000` (`DIRECT_MAP`): the usable physical memory, up to `MAX_PHYSICAL_MEMORY`. Use `memory::phys_to_virt` to access a physical address
+  - `0xffffff4000000000` (`VIRTUAL_MEMORY`): pages mapped with `memory::map`
+  - `0xffffffff80000000` (`KERNEL_VMA`): the kernel and the VGA buffer (4MB)

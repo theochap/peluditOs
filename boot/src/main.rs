@@ -25,6 +25,7 @@ pub extern "C" fn kmain(multiboot_info: usize) -> ! {
     memory::self_test();
     kprintln!("Physical memory allocator ready!");
     memory::heap_self_test();
+    memory::paging_self_test();
 
     let name = String::from("peluditOs");
     let message = format!("Hello from the heap of {name}! 6 * 7 = {}", 6 * 7);
