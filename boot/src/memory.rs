@@ -4,7 +4,8 @@
 //! memory after that for now, since the kernel can't access it.
 //!
 //! The kernel is loaded at 2MiB. The first zone of the buddy allocator, from 2MiB to 4MiB, contains the
-//! kernel followed by the bootstrap allocator, which holds the data structures of the buddy allocator.
+//! kernel followed by the bootstrap allocator, which holds the data structures of the buddy allocator. When
+//! the bootstrap allocator runs out of memory, it gets more from the buddy allocator.
 
 use core::{fmt::Write, ops::Range, ptr};
 
@@ -136,6 +137,7 @@ pub fn alloc<Zone: MemZoneExt>() -> Result<usize, BuddyAllocatorError> {
         buddy_allocator,
     } = memory.as_mut().expect("the memory isn't initialized");
 
+    buddy_allocator.refill_bootstrap_allocator(kmalloc, phys_to_virt);
     buddy_allocator.alloc::<Zone>(kmalloc)
 }
 
@@ -147,6 +149,8 @@ pub fn free<Zone: MemZoneExt>(phys_addr: usize) -> Result<(), BuddyAllocatorErro
         buddy_allocator,
     } = memory.as_mut().expect("the memory isn't initialized");
 
+    // Freeing a part of a zone can split it, which needs memory.
+    buddy_allocator.refill_bootstrap_allocator(kmalloc, phys_to_virt);
     buddy_allocator.free::<Zone>(kmalloc, phys_addr)
 }
 

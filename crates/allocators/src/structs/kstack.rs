@@ -60,8 +60,8 @@ impl<T: 'static> KStack<T> {
         self.0.as_mut().map(|inner| &mut inner.tail)
     }
 
-    pub fn pop(&mut self) -> Option<T> {
-        let KStackInner { head, tail } = self.0.take()?.take();
+    pub fn pop(&mut self, kbox_maker: &mut KMalloc) -> Option<T> {
+        let KStackInner { head, tail } = kbox_maker.free_box(self.0.take()?);
         *self = tail;
         Some(head)
     }
@@ -127,13 +127,16 @@ mod tests {
         let mut stack = KStack::new(&mut kmalloc, 1).unwrap();
         stack.push(&mut kmalloc, 2).unwrap();
 
-        assert_eq!(stack.pop(), Some(2));
-        assert_eq!(stack.pop(), Some(1));
-        assert_eq!(stack.pop(), None);
+        assert_eq!(stack.pop(&mut kmalloc), Some(2));
+        assert_eq!(stack.pop(&mut kmalloc), Some(1));
+        assert_eq!(stack.pop(&mut kmalloc), None);
         assert_eq!(stack.head(), None);
 
+        // The memory of the elements that were removed is used again.
+        let offset = kmalloc.offset;
         stack.push(&mut kmalloc, 3).unwrap();
-        assert_eq!(stack.pop(), Some(3));
+        assert_eq!(kmalloc.offset, offset);
+        assert_eq!(stack.pop(&mut kmalloc), Some(3));
     }
 
     /// Running out of memory shouldn't lose the elements that are already in the stack.

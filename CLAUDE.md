@@ -69,7 +69,8 @@ The allocator system (`crates/allocators`) implements a hierarchical memory mana
 
 #### Core Allocator Types
 - **KMalloc** (`kmalloc.rs`): Bootstrap bump allocator for initial kernel heap setup
-- **KBox** (`kbox.rs`): Owned smart pointer for heap-allocated values (kernel equivalent of Box)
+- **KBox** (`kbox.rs`): Owned smart pointer for heap-allocated values (kernel equivalent of Box). Dropping it leaks its memory, use `KMalloc::free_box`
+- **FreeList** (`free_list.rs`): Intrusive list of freed blocks. `KMalloc` has one for each block size, up to 128 bytes
 - **KArc** (`karc.rs`): Reference-counted smart pointer for shared ownership
 - **KStack** (`kstack.rs`): Stack-based collection for kernel use
 
@@ -78,6 +79,7 @@ The allocator system (`crates/allocators`) implements a hierarchical memory mana
 - **MemZone** (`physical_alloc/memzone.rs`): Hierarchical memory zones from 4KB to 2MB
   - Uses recursive type system: MemZone4K -> MemZone8K -> ... -> MemZone2M
   - Each zone can be split into two smaller zones or consolidated
+- **Bookkeeping memory**: The zones are stored in `KMalloc`. Call `BuddyAllocator::refill_bootstrap_allocator` before `alloc` and `free`, to give it more physical memory when it runs out
 - **MemoryMap** (`physical_alloc/memmap.rs`): Tracks available/reserved physical memory regions
 
 #### Testing Strategy
