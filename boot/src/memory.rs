@@ -4,14 +4,14 @@
 //! memory after that for now, since the kernel can't access it.
 //!
 //! The kernel is loaded at 2MiB. The first zone of the buddy allocator, from 2MiB to 4MiB, contains the
-//! kernel followed by the bootstrap allocator, which holds the data structures of the buddy allocator. When
-//! the bootstrap allocator runs out of memory, it gets more from the buddy allocator.
+//! kernel followed by the bootstrap allocator, which holds the data structures of the buddy allocator.
 
 use core::{fmt::Write, ops::Range, ptr};
 
 use pelu_alloc::{
     physical_alloc::{
         buddy::{BuddyAllocator, BuddyAllocatorError},
+        frame::Frame,
         memmap::{MemoryMap, MemoryMapEntry, MemoryMapKind},
         memzone::MemZoneExt,
     },
@@ -33,12 +33,7 @@ unsafe extern "C" {
     static __kernel_end: u8;
 }
 
-struct PhysicalMemory {
-    kmalloc: KMalloc,
-    buddy_allocator: BuddyAllocator,
-}
-
-static PHYSICAL_MEMORY: Mutex<Option<PhysicalMemory>> = Mutex::new(None);
+static BUDDY_ALLOCATOR: Mutex<Option<BuddyAllocator>> = Mutex::new(None);
 
 /// Returns the address at which the kernel can access the given physical address.
 pub fn phys_to_virt(phys_addr: usize) -> *mut u8 {
@@ -121,52 +116,49 @@ pub unsafe fn init(multiboot_info: usize) {
     let buddy_allocator =
         BuddyAllocator::new(&mut kmalloc, memmap).expect("cannot create the buddy allocator");
 
-    *PHYSICAL_MEMORY.lock() = Some(PhysicalMemory {
-        kmalloc,
-        buddy_allocator,
-    });
+    // TODO: the buddy allocator doesn't need `kmalloc` anymore, use the rest of its memory for the kernel objects.
+    *BUDDY_ALLOCATOR.lock() = Some(buddy_allocator);
 }
 
-/// Allocates a zone of physical memory, and returns its physical address.
+/// Allocates a zone of physical memory.
 ///
 /// The memory isn't initialized. Use [`phys_to_virt`] to access it.
-pub fn alloc<Zone: MemZoneExt>() -> Result<usize, BuddyAllocatorError> {
-    let mut memory = PHYSICAL_MEMORY.lock();
-    let PhysicalMemory {
-        kmalloc,
-        buddy_allocator,
-    } = memory.as_mut().expect("the memory isn't initialized");
-
-    buddy_allocator.refill_bootstrap_allocator(kmalloc, phys_to_virt);
-    buddy_allocator.alloc::<Zone>(kmalloc)
+pub fn alloc<Zone: MemZoneExt>() -> Result<Frame<Zone>, BuddyAllocatorError> {
+    BUDDY_ALLOCATOR
+        .lock()
+        .as_mut()
+        .expect("the memory isn't initialized")
+        .alloc()
 }
 
 /// Frees a zone of physical memory that was allocated with [`alloc`].
-pub fn free<Zone: MemZoneExt>(phys_addr: usize) -> Result<(), BuddyAllocatorError> {
-    let mut memory = PHYSICAL_MEMORY.lock();
-    let PhysicalMemory {
-        kmalloc,
-        buddy_allocator,
-    } = memory.as_mut().expect("the memory isn't initialized");
-
-    // Freeing a part of a zone can split it, which needs memory.
-    buddy_allocator.refill_bootstrap_allocator(kmalloc, phys_to_virt);
-    buddy_allocator.free::<Zone>(kmalloc, phys_addr)
+pub fn free<Zone: MemZoneExt>(frame: Frame<Zone>) {
+    BUDDY_ALLOCATOR
+        .lock()
+        .as_mut()
+        .expect("the memory isn't initialized")
+        .free(frame)
+        .expect("the frame wasn't allocated by the buddy allocator");
 }
 
 /// Checks that we can allocate, access and free physical memory.
 pub fn self_test() {
     use pelu_alloc::physical_alloc::memzone::{MemCell, MemZone512};
 
-    /// Fills a zone with values that depend on their address.
-    fn fill<Zone: MemZoneExt>(phys_addr: usize) {
-        for addr in (phys_addr..phys_addr + Zone::SIZE).step_by(size_of::<usize>()) {
+    /// The addresses of all the words of a frame.
+    fn words<Zone: MemZoneExt>(frame: &Frame<Zone>) -> impl Iterator<Item = usize> + use<Zone> {
+        (frame.addr()..frame.addr() + Zone::SIZE).step_by(size_of::<usize>())
+    }
+
+    /// Fills a frame with values that depend on their address.
+    fn fill<Zone: MemZoneExt>(frame: &Frame<Zone>) {
+        for addr in words(frame) {
             unsafe { phys_to_virt(addr).cast::<usize>().write_volatile(!addr) };
         }
     }
 
-    fn check<Zone: MemZoneExt>(phys_addr: usize) {
-        for addr in (phys_addr..phys_addr + Zone::SIZE).step_by(size_of::<usize>()) {
+    fn check<Zone: MemZoneExt>(frame: &Frame<Zone>) {
+        for addr in words(frame) {
             let value = unsafe { phys_to_virt(addr).cast::<usize>().read_volatile() };
             assert_eq!(
                 value, !addr,
@@ -178,21 +170,28 @@ pub fn self_test() {
     let page = alloc::<MemCell>().unwrap();
     let other_page = alloc::<MemCell>().unwrap();
     let large_page = alloc::<MemZone512>().unwrap();
-    kprintln!("Allocated pages at {page:#x}, {other_page:#x} and {large_page:#x} (2MiB)");
+    kprintln!(
+        "Allocated pages at {:#x}, {:#x} and {:#x} (2MiB)",
+        page.addr(),
+        other_page.addr(),
+        large_page.addr()
+    );
 
     // Fill all of them before checking them, to make sure that they don't overlap.
-    fill::<MemCell>(page);
-    fill::<MemCell>(other_page);
-    fill::<MemZone512>(large_page);
-    check::<MemCell>(page);
-    check::<MemCell>(other_page);
-    check::<MemZone512>(large_page);
+    fill(&page);
+    fill(&other_page);
+    fill(&large_page);
+    check(&page);
+    check(&other_page);
+    check(&large_page);
 
     // A page that was freed can be allocated again, but the other one is still in use.
-    free::<MemCell>(page).unwrap();
-    assert_eq!(alloc::<MemCell>(), Ok(page));
+    let addr = page.addr();
+    free(page);
+    let page = alloc::<MemCell>().unwrap();
+    assert_eq!(page.addr(), addr);
 
-    free::<MemCell>(page).unwrap();
-    free::<MemCell>(other_page).unwrap();
-    free::<MemZone512>(large_page).unwrap();
+    free(page);
+    free(other_page);
+    free(large_page);
 }

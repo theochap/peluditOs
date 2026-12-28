@@ -5,6 +5,7 @@
 //! We're using a buddy system to manage the allocation of physical memory pages.
 
 pub mod buddy;
+pub mod frame;
 pub mod memmap;
 pub mod memzone;
 
