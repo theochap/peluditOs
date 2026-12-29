@@ -52,12 +52,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "pelu-interrupts"
+version = "0.1.0"
+
+[[package]]
 name = "pelu-long"
 version = "0.1.0"
 dependencies = [
  "cc",
  "pelu-alloc",
  "pelu-graphics",
+ "pelu-interrupts",
  "pelu-multiboot",
  "spin 0.10.0",
 ]
