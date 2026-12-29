@@ -17,7 +17,6 @@ exclude = [
 ]
 
 [workspace.dependencies]
-lazy_static = { version = "1.5.0", features = ["spin_no_std"] }
 spin = { version = "0.10.0" }
 pelu-graphics = { path = "crates/graphics" }
 pelu-alloc = { path = "crates/allocators" }

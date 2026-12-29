@@ -51,11 +51,21 @@ impl<'a> MultibootInfo<'a> {
         bytes.get(..total_size).map(Self)
     }
 
+    /// Returns `None` if the information structure is bigger than `max_size`.
+    ///
     /// # Safety
-    /// `ptr` has to point to a multiboot2 information structure, which has to stay valid and
-    /// unmodified for `'a`.
-    pub unsafe fn from_ptr(ptr: *const u8) -> Option<Self> {
+    /// `ptr` has to point to a multiboot2 information structure, which has to stay unmodified for `'a`. The memory
+    /// has to be valid for `max_size` bytes, but the bytes after the structure are never read.
+    pub unsafe fn from_ptr(ptr: *const u8, max_size: usize) -> Option<Self> {
+        if max_size < HEADER_SIZE {
+            return None;
+        }
+        // SAFETY: the memory contains at least the header.
         let total_size = unsafe { ptr.cast::<u32>().read_unaligned() } as usize;
+        if total_size > max_size {
+            return None;
+        }
+        // SAFETY: the memory is valid for `max_size` bytes, which is at least `total_size`.
         Self::new(unsafe { core::slice::from_raw_parts(ptr, total_size) })
     }
 
@@ -139,6 +149,20 @@ mod tests {
                 (0xfd00000000, 0x300000000, false),
             ]
         );
+    }
+
+    #[test]
+    fn test_from_ptr() {
+        let from_ptr = |max_size| unsafe { MultibootInfo::from_ptr(QEMU_6G.as_ptr(), max_size) };
+
+        for max_size in [QEMU_6G.len(), usize::MAX] {
+            assert_eq!(from_ptr(max_size).unwrap().as_bytes(), QEMU_6G);
+        }
+        for max_size in [0, HEADER_SIZE - 1, HEADER_SIZE, QEMU_6G.len() - 1] {
+            assert!(from_ptr(max_size).is_none());
+        }
+        // Nothing is read if there isn't enough memory for the header.
+        assert!(unsafe { MultibootInfo::from_ptr(core::ptr::null(), 0) }.is_none());
     }
 
     #[test]

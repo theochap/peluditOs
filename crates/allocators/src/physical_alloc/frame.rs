@@ -1,15 +1,40 @@
 use core::marker::PhantomData;
 
-use crate::physical_alloc::{
-    buddy::BuddyAllocatorError,
-    memzone::{DEFAULT_MEM_CELL_SIZE, MemZoneExt},
-};
+use crate::physical_alloc::buddy::BuddyAllocatorError;
 
-/// An allocator of physical memory. This is the interface of the buddy allocator.
-pub trait FrameAllocator<const BASE: usize = DEFAULT_MEM_CELL_SIZE> {
-    fn alloc<T: MemZoneExt<BASE>>(&mut self) -> Result<Frame<T>, BuddyAllocatorError>;
+/// An allocator of physical memory, for the memzones of type `T`.
+///
+/// The buddy allocator implements this for all of the memzones. The other allocators can support some of them only, so
+/// using the wrong size doesn't compile:
+/// ```compile_fail,E0277
+/// use pelu_alloc::physical_alloc::{
+///     buddy::BuddyAllocatorError,
+///     frame::{Frame, FrameAllocator},
+///     memzone::{MemCell, MemZone512},
+/// };
+///
+/// struct Pages;
+///
+/// impl FrameAllocator<MemCell> for Pages {
+///     fn alloc(&mut self) -> Result<Frame<MemCell>, BuddyAllocatorError> {
+///         Err(BuddyAllocatorError::OutOfPhysicalMemoryPages)
+///     }
+///
+///     fn free(&mut self, _frame: Frame<MemCell>) -> Result<(), BuddyAllocatorError> {
+///         Ok(())
+///     }
+/// }
+///
+/// fn alloc_large_page(allocator: &mut impl FrameAllocator<MemZone512>) {
+///     let _ = allocator.alloc();
+/// }
+///
+/// alloc_large_page(&mut Pages);
+/// ```
+pub trait FrameAllocator<T> {
+    fn alloc(&mut self) -> Result<Frame<T>, BuddyAllocatorError>;
 
-    fn free<T: MemZoneExt<BASE>>(&mut self, frame: Frame<T>) -> Result<(), BuddyAllocatorError>;
+    fn free(&mut self, frame: Frame<T>) -> Result<(), BuddyAllocatorError>;
 }
 
 /// Physical memory that was allocated by the buddy allocator. `T` is the type of the memzone it uses.

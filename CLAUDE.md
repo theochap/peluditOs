@@ -74,30 +74,30 @@ cargo clippy --tests
 4. **Higher Half** (`boot/boot/long-mode-entry.s`): Jumps to `KERNEL_VMA` (`0xffffffff80000000`), where the first GiB of physical memory is mapped, and removes the identity mapping
 5. **Kernel Entry** (`boot/src/main.rs:kmain`): Rust kernel main function
 6. **Fault Handlers** (`boot/src/faults.rs`): Loads the tables of `crates/interrupts`. This is done first, because a fault resets the computer without them
-7. **Memory** (`boot/src/memory.rs`): Maps the physical memory in the direct map, and gives the multiboot2 memory map (parsed by `crates/multiboot`) to the buddy allocator. The kernel and the bootstrap allocator use the physical memory from 2MB to 4MB, which is all that stays mapped at `KERNEL_VMA`
+7. **Memory** (`boot/src/memory.rs`): Maps the physical memory in the direct map, and gives the multiboot2 memory map (parsed by `crates/multiboot`) to the buddy allocator
+   - The physical memory from 2MB to 4MB contains the kernel, a copy of the multiboot2 information and the first page tables. This is all that stays mapped at `KERNEL_VMA`
+   - The only memory allocated before the buddy allocator is ready is for these page tables, by `BootstrapFrames`. The state of the zones is at the end of the biggest region
 8. **Kernel Stack** (`boot/src/stack.rs`): Continues with `main`, on a stack followed by a page that is never mapped. An overflow causes a double fault, which is handled on the backup stack
 
 ### Memory Management Architecture
 
 The allocator system (`crates/allocators`) implements a hierarchical memory management design:
 
-#### Core Allocator Types
-- **KMalloc** (`kmalloc.rs`): Bootstrap bump allocator, only used to create the buddy allocator. After `memory::init`, the kernel uses the types of the `alloc` crate: `memory.rs` registers `Heap` as the global allocator
-- **KBox** (`kbox.rs`): Owned smart pointer for heap-allocated values (kernel equivalent of Box). Dropping it leaks its memory, use `KMalloc::free_box`
-- **FreeList** (`free_list.rs`): Intrusive list of freed blocks. `KMalloc` has one for each block size, up to 128 bytes
-- **KArc** (`karc.rs`): Reference-counted smart pointer for shared ownership
-- **KStack** (`kstack.rs`): Stack-based collection for kernel use
+The kernel uses the types of the `alloc` crate (`Box`, `Vec`, `BTreeMap`...), not its own data structures. They can be used after `memory::init`, because `memory.rs` registers `Heap` as the global allocator. When running out of memory has to be handled, use `Vec::try_reserve`: most of the other types panic.
+
+#### Heap
+- **Heap** (`heap.rs`): General purpose heap on top of the buddy allocator, for sizes that are only known at runtime. Uses free lists of blocks for the sizes up to 2KB
+- **FreeList** (`structs/free_list.rs`): Intrusive list of freed blocks. The links are inside of the blocks, so it doesn't need to allocate memory
 
 #### Physical Memory Management
-- **Buddy Allocator** (`physical_alloc/buddy.rs`): Manages physical page allocation using buddy system algorithm
+- **Buddy Allocator** (`physical_alloc/buddy.rs`): Manages physical page allocation using buddy system algorithm. It never accesses the memory it manages
 - **MemZone** (`physical_alloc/memzone.rs`): Hierarchical memory zones from 4KB to 2MB
   - Uses recursive type system: MemZone4K -> MemZone8K -> ... -> MemZone2M
   - Each zone can be split into two smaller zones or consolidated
   - Both sides are stored inside of the zone, so splitting doesn't allocate memory. The smallest zones contain 64 cells and use one bit for each (`MemCells64`), so a 2MB zone takes 96 bytes
 - **Frame** (`physical_alloc/frame.rs`): Owned physical memory returned by `BuddyAllocator::alloc`. It has to be given back to `free`, so double frees and wrong sizes don't compile
-- **Heap** (`heap.rs`): General purpose heap on top of the buddy allocator, for sizes that are only known at runtime. Uses free lists of blocks for the sizes up to 2KB
-- **FrameAllocator** (`physical_alloc/frame.rs`): Interface of the buddy allocator, used by the page tables
-- **MemoryMap** (`physical_alloc/memmap.rs`): Tracks available/reserved physical memory regions
+- **FrameAllocator** (`physical_alloc/frame.rs`): Interface of the allocators of physical memory, for a given size. The page tables only need 4KB pages
+- **MemoryMapEntry** (`physical_alloc/memmap.rs`): A region of the physical memory. `BuddyAllocator::new` takes an iterator of them, and the memory to use for the state of the zones
 
 #### Page Tables (`address_translator`)
 - **VirtualMemTable** / **VirtualMemCell** (`virtual_mem_table.rs`): Recursive page tables, in the format used by the CPU. The `X86P4` to `X86P1` types are in `x86_types.rs`
@@ -121,7 +121,7 @@ The mistakes that shouldn't compile are tested with `compile_fail` doc tests. Th
 ## Key Design Patterns
 
 1. **No-std Kernel Code**: All kernel code must work without standard library
-2. **Static Lifetime References**: Allocators return `&'static mut T` for kernel-lifetime allocations
+2. **Static Lifetime References**: The memory that the kernel never frees is a `&'static mut T`, such as the state of the zones of the buddy allocator
 3. **Error Handling**: Uses Result types with custom error enums (no panics in production)
 4. **Assembly Integration**: Boot code written in AT&T syntax assembly, linked with Rust via build.rs
 
