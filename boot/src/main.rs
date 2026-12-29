@@ -4,24 +4,39 @@
 extern crate alloc;
 
 use alloc::{format, string::String};
-use core::fmt::Write;
+use core::{
+    fmt::{self, Write},
+    sync::atomic::{AtomicBool, Ordering},
+};
 
 use pelu_graphics::{VGA_STATE, clear_screen, kprintln};
 
+mod faults;
 mod memory;
+mod stack;
 
 /// The entrypoint of the kernel, called by `boot/long-mode-entry.s`.
 ///
 /// `multiboot_info` is the physical address of the multiboot2 information.
 #[unsafe(no_mangle)]
 pub extern "C" fn kmain(multiboot_info: usize) -> ! {
+    // The faults print a message, so the handlers can be set up before anything else.
+    faults::init();
+
     // Clear the screen...
     clear_screen();
 
     kprintln!("Booted in long mode!");
+    faults::self_test();
 
     // SAFETY: the address comes from the bootloader, and we only call this once.
     unsafe { memory::init(multiboot_info) };
+
+    stack::run(main)
+}
+
+/// The rest of the kernel, which doesn't use the stack of the boot code.
+extern "C" fn main() -> ! {
     memory::self_test();
     kprintln!("Physical memory allocator ready!");
     memory::heap_self_test();
@@ -36,9 +51,19 @@ pub extern "C" fn kmain(multiboot_info: usize) -> ! {
 
 #[panic_handler]
 fn panic(info: &core::panic::PanicInfo) -> ! {
-    // SAFETY: there is only one thread and it won't run anymore. The lock may be held if we panicked while printing.
-    unsafe { VGA_STATE.force_unlock() };
-    kprintln!("{info}");
+    stop(format_args!("{info}"))
+}
+
+/// Prints a message and stops the kernel.
+pub fn stop(message: fmt::Arguments) -> ! {
+    static IS_STOPPING: AtomicBool = AtomicBool::new(false);
+
+    // Don't try again if printing the message caused another error.
+    if !IS_STOPPING.swap(true, Ordering::Relaxed) {
+        // SAFETY: there is only one thread and it won't run anymore. The lock may be held if we stopped while printing.
+        unsafe { VGA_STATE.force_unlock() };
+        kprintln!("{message}");
+    }
 
     loop {}
 }

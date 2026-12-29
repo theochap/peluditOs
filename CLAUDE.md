@@ -6,6 +6,18 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 PeluditOS is an x86-64 operating system kernel written in Rust. The kernel uses a custom bootloader sequence that transitions from protected mode to long mode (64-bit) using multiboot2 protocol and Limine bootloader.
 
+## Design Principles
+
+PeluditOS insists on safety, and is meant to be open source so that other projects can reuse its components.
+
+1. **Stable Rust only**: No nightly features or compiler flags, ever. Use the latest stable version, and check that a feature is stable before using it
+2. **Catch bugs at compile time**: Use the types and the constant evaluation to find as many mistakes as possible, as early as possible. The mistakes that shouldn't compile need a `compile_fail` test
+3. **Avoid unsafe code**: It's only allowed when it can't be avoided, or when safe code would be too slow. This should be extremely rare, and is usually for the data structures that need concurrent access
+   - Isolate it in small modules, with a safe interface that can't be misused
+   - Explain why it's valid in a `SAFETY` comment
+   - Test it exhaustively
+4. **Write libraries**: The components are in separate crates that don't depend on the kernel, in `crates/`. They have generic interfaces, so that it's easy to replace or extend some of them
+
 ## Build Commands
 
 ### Kernel Building
@@ -61,7 +73,9 @@ cargo clippy --tests
    - Enables PAE and long mode via control registers
 4. **Higher Half** (`boot/boot/long-mode-entry.s`): Jumps to `KERNEL_VMA` (`0xffffffff80000000`), where the first GiB of physical memory is mapped, and removes the identity mapping
 5. **Kernel Entry** (`boot/src/main.rs:kmain`): Rust kernel main function
-6. **Memory** (`boot/src/memory.rs`): Maps the physical memory in the direct map, and gives the multiboot2 memory map (parsed by `crates/multiboot`) to the buddy allocator. The kernel and the bootstrap allocator use the physical memory from 2MB to 4MB, which is all that stays mapped at `KERNEL_VMA`
+6. **Fault Handlers** (`boot/src/faults.rs`): Loads the tables of `crates/interrupts`. This is done first, because a fault resets the computer without them
+7. **Memory** (`boot/src/memory.rs`): Maps the physical memory in the direct map, and gives the multiboot2 memory map (parsed by `crates/multiboot`) to the buddy allocator. The kernel and the bootstrap allocator use the physical memory from 2MB to 4MB, which is all that stays mapped at `KERNEL_VMA`
+8. **Kernel Stack** (`boot/src/stack.rs`): Continues with `main`, on a stack followed by a page that is never mapped. An overflow causes a double fault, which is handled on the backup stack
 
 ### Memory Management Architecture
 
@@ -89,10 +103,20 @@ The allocator system (`crates/allocators`) implements a hierarchical memory mana
 - **VirtualMemTable** / **VirtualMemCell** (`virtual_mem_table.rs`): Recursive page tables, in the format used by the CPU. The `X86P4` to `X86P1` types are in `x86_types.rs`
 - **AddressSpace** (`mod.rs`): Maps and unmaps 4KB (`MemCell`) and 2MB (`MemZone512`) frames. The kernel uses it through `memory::map` and `memory::unmap`, in `memory::VIRTUAL_MEMORY`
 
-#### Testing Strategy
+### Fault Handling (`crates/interrupts`)
+
+- **Faults** (`faults.rs`): Each fault is a type that implements `Fault`. The `faults!` table is the only place that describes them: vector, what the handler receives, if it can return, and which stack it uses
+- **Handler** (`idt.rs`): Implemented for an empty type, and given to `Idt::set`. `Idt::new` needs a default handler for all of the faults
+- **Segments** (`segments.rs`): The GDT and the TSS. Loading them returns an `Ist`, the proof that the backup stack is ready
+- **cpu.rs**: The assembly code, and all of the unsafe code of the crate
+- The handlers of the kernel are in `boot/src/faults.rs`. They can't wait for a lock, because the code that caused the fault may be holding it
+
+### Testing Strategy
 The allocator crate uses conditional compilation for testing:
 - Production code: `#![cfg_attr(not(test), no_std)]` - compiles as no_std for kernel
 - Test code: When `cargo test` runs, std library is available for using Vec, HashMap, etc. to mock physical memory
+
+The mistakes that shouldn't compile are tested with `compile_fail` doc tests. The tests of the interrupts crate also run the assembly code of the handlers, in user mode.
 
 ## Key Design Patterns
 
@@ -108,5 +132,5 @@ The allocator crate uses conditional compilation for testing:
 - Image format: ISO with both BIOS and UEFI support
 - Virtual memory, with 4-level paging. The size of the first two ranges is `MAX_PHYSICAL_MEMORY` (in `boot/src/memory.rs`), these are the addresses for 256GB:
   - `0xffffff0000000000` (`DIRECT_MAP`): the usable physical memory, up to `MAX_PHYSICAL_MEMORY`. Use `memory::phys_to_virt` to access a physical address
-  - `0xffffff4000000000` (`VIRTUAL_MEMORY`): pages mapped with `memory::map`
+  - `0xffffff4000000000` (`VIRTUAL_MEMORY`): pages mapped with `memory::map`. The last 64KB are the stack of the kernel, after its guard page
   - `0xffffffff80000000` (`KERNEL_VMA`): the kernel and the VGA buffer (4MB)

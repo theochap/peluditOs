@@ -8,6 +8,7 @@ edition = "2024"
 [dependencies]
 pelu-alloc = { path = "../crates/allocators" }
 pelu-graphics = { path = "../crates/graphics" }
+pelu-interrupts = { path = "../crates/interrupts" }
 pelu-multiboot = { path = "../crates/multiboot" }
 spin = { version = "0.10.0" }
 
