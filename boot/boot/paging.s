@@ -54,7 +54,7 @@ setup_identity_paging:
 
 // Similar to setup_identity_paging.
 // Maps the first GiB of physical memory at 0xffffffff80000000 (KERNEL_VMA).
-// `memory::init` only keeps the first 4MiB, after mapping all of the physical memory somewhere else.
+// `memory::init` only keeps what the kernel uses, after mapping all of the physical memory somewhere else.
 setup_paging_for_kernel:
     leal p4_table, %eax
     leal p3_table_kernel, %ecx

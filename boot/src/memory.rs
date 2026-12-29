@@ -4,11 +4,11 @@
 //! - [`DIRECT_MAP`] contains all of the usable physical memory, see [`phys_to_virt`].
 //! - [`VIRTUAL_MEMORY`] is used to map pages, see [`map`]. It's followed by the stack of the kernel.
 //! - [`KERNEL_VMA`] contains the kernel and the VGA buffer. `boot/paging.s` maps the first GiB of physical
-//!   memory there, and [`init`] only keeps the first 4MiB.
+//!   memory there, and [`init`] only keeps what the kernel uses.
 //!
-//! The kernel is loaded at 2MiB. The first zone of the buddy allocator, from 2MiB to 4MiB, contains the
-//! kernel, a copy of the multiboot2 information, and the first page tables of the direct map. The rest of the zone is
-//! given to the buddy allocator.
+//! The kernel is loaded at 2MiB. It's followed by a copy of the multiboot2 information, and by the first page tables of
+//! the direct map. The buddy allocator reserves the zones that contain them, see [`kernel_zones`]. The rest of the last
+//! one is then given to the buddy allocator.
 //!
 //! The types of the `alloc` crate (`String`, `Vec`, `Box`...) can be used after calling [`init`].
 
@@ -49,8 +49,8 @@ const MAX_PHYSICAL_MEMORY: usize = 256 * GIB;
 const KERNEL_VMA: usize = 0xffff_ffff_8000_0000;
 /// The amount of physical memory that is mapped at `KERNEL_VMA` during the boot. Has to match `boot/paging.s`.
 const BOOT_MAPPED_MEMORY: usize = GIB;
-/// The physical memory that contains the kernel, followed by what we need to create the buddy allocator.
-const KERNEL_ZONE: Range<usize> = 2 << 20..4 << 20;
+/// The physical address at which the kernel is loaded. Has to match `link.ld`.
+const KERNEL_START: usize = 2 << 20;
 /// The memory needed after the kernel for the first page tables. Has to match `link.ld`.
 const BOOTSTRAP_MEMORY: usize = 64 << 10;
 
@@ -104,6 +104,8 @@ struct Memory {
     buddy_allocator: BuddyAllocator,
     heap: Heap,
     address_space: AddressSpace,
+    /// The physical memory that is mapped for the kernel, see [`kernel_zones`].
+    kernel_zones: Range<usize>,
 }
 
 static MEMORY: Mutex<Option<Memory>> = Mutex::new(None);
@@ -170,10 +172,11 @@ pub fn phys_to_virt(phys_addr: usize) -> *mut u8 {
 ///
 /// # Safety
 /// `multiboot_info` has to be the physical address of the multiboot2 information. This function has to
-/// be called only once, since it overwrites the memory between the end of the kernel and 4MiB.
+/// be called only once, since it overwrites the memory after the kernel.
 pub unsafe fn init(multiboot_info: usize) {
     // SAFETY: the caller guarantees that the address is valid, and that we only call this once.
     let (info, info_end) = unsafe { copy_multiboot_info(multiboot_info) };
+    let kernel_zones = kernel_zones(info_end);
     let regions = usable_regions(info);
 
     kprintln!("Usable memory:");
@@ -191,15 +194,15 @@ pub unsafe fn init(multiboot_info: usize) {
         .map(|region| region.start..region.end.min(MAX_PHYSICAL_MEMORY))
         .filter(|region| !region.is_empty());
 
-    let zones = zones_memory(regions.clone());
+    let zones = zones_memory(regions.clone(), kernel_zones.end);
 
     // SAFETY: the tables were created by `boot/paging.s`, and they only map the kernel. The new ones come from the
-    // zone of the kernel. All of them are mapped at `KERNEL_VMA`.
+    // zones of the kernel. All of them are mapped at `KERNEL_VMA`.
     let mut address_space =
         unsafe { AddressSpace::new(p4_table_addr(), KERNEL_VMA, VIRTUAL_MEMORY, flush_tlb) };
 
     // SAFETY: we only call this once, and we don't use the memory after the multiboot information for anything else.
-    let mut bootstrap_frames = unsafe { BootstrapFrames::new(info_end) };
+    let mut bootstrap_frames = unsafe { BootstrapFrames::new(info_end..kernel_zones.end) };
 
     // The buddy allocator needs the direct map, and the direct map needs memory for its page tables. Start with what is
     // needed to create the buddy allocator: the memory of its zones, and the first GiB for the next page tables.
@@ -209,18 +212,19 @@ pub unsafe fn init(multiboot_info: usize) {
         map_physical_memory(&mut address_space, &mut bootstrap_frames, region.start..end);
     }
 
-    // SAFETY: same as above. The tables are in the kernel zone, which is now in the direct map.
+    // SAFETY: same as above. The tables are in the zones of the kernel, which are now in the direct map.
     let mut address_space =
         unsafe { AddressSpace::new(p4_table_addr(), DIRECT_MAP.start, VIRTUAL_MEMORY, flush_tlb) };
 
     // SAFETY: we only call this once, and `zones` is in the direct map.
-    let mut buddy_allocator = unsafe { create_buddy_allocator(regions.clone(), zones) };
+    let mut buddy_allocator =
+        unsafe { create_buddy_allocator(regions.clone(), zones, kernel_zones.clone()) };
 
     // From now on, the page tables come from the buddy allocator. Give it the pages that we didn't use.
     while let Ok(frame) = bootstrap_frames.alloc() {
         buddy_allocator
             .free(frame)
-            .expect("the kernel zone isn't reserved");
+            .expect("the zones of the kernel aren't reserved");
     }
 
     // Map the rest of the physical memory.
@@ -233,7 +237,7 @@ pub unsafe fn init(multiboot_info: usize) {
     }
 
     // From now on, the memory after the kernel is only accessed through the direct map.
-    for phys_addr in (KERNEL_ZONE.end..BOOT_MAPPED_MEMORY).step_by(LARGE_PAGE_SIZE) {
+    for phys_addr in (kernel_zones.end..BOOT_MAPPED_MEMORY).step_by(LARGE_PAGE_SIZE) {
         // SAFETY: the kernel and the copy of the multiboot information end before this.
         unsafe { address_space.unmap_unowned::<MemZone512>(KERNEL_VMA + phys_addr) }
             .expect("the physical memory wasn't mapped during the boot");
@@ -243,7 +247,15 @@ pub unsafe fn init(multiboot_info: usize) {
         buddy_allocator,
         heap: Heap::new(DIRECT_MAP.start),
         address_space,
+        kernel_zones,
     });
+}
+
+/// Returns the zones of physical memory to reserve for the kernel.
+///
+/// They contain everything until `used_end`, the end of the memory that is already in use, and the first page tables.
+fn kernel_zones(used_end: usize) -> Range<usize> {
+    KERNEL_START..(used_end + BOOTSTRAP_MEMORY).next_multiple_of(LARGE_PAGE_SIZE)
 }
 
 /// Copies the multiboot2 information after the kernel, and returns it with the physical address of its end.
@@ -252,7 +264,7 @@ pub unsafe fn init(multiboot_info: usize) {
 ///
 /// # Safety
 /// `phys_addr` has to be the physical address of the multiboot2 information. This can only be called once, before using
-/// the memory between the end of the kernel and the end of its zone.
+/// the memory after the kernel.
 unsafe fn copy_multiboot_info(phys_addr: usize) -> (MultibootInfo<'static>, usize) {
     assert!(
         phys_addr < BOOT_MAPPED_MEMORY,
@@ -263,22 +275,23 @@ unsafe fn copy_multiboot_info(phys_addr: usize) -> (MultibootInfo<'static>, usiz
     let info = unsafe { MultibootInfo::from_ptr(ptr, BOOT_MAPPED_MEMORY - phys_addr) }
         .expect("invalid multiboot information");
 
+    let size = info.as_bytes().len();
+    let kernel_end = &raw const __kernel_end as usize - KERNEL_VMA;
+
     // Check this before writing anything after the kernel.
+    let kernel_zones = kernel_zones(kernel_end + size);
+    assert!(
+        kernel_zones.end <= BOOT_MAPPED_MEMORY,
+        "the multiboot information is too big"
+    );
     assert!(
         usable_regions(info)
-            .any(|region| { region.start <= KERNEL_ZONE.start && region.end >= KERNEL_ZONE.end }),
+            .any(|region| { region.start <= kernel_zones.start && region.end >= kernel_zones.end }),
         "the kernel isn't in usable memory"
     );
 
-    let size = info.as_bytes().len();
-    let kernel_end = &raw const __kernel_end as usize - KERNEL_VMA;
-    assert!(
-        kernel_end + size + BOOTSTRAP_MEMORY <= KERNEL_ZONE.end,
-        "the multiboot information is too big"
-    );
-
     let copy = (KERNEL_VMA + kernel_end) as *mut u8;
-    // SAFETY: nothing else uses the memory after the kernel, and we just checked that this is before the end of its zone.
+    // SAFETY: nothing else uses the memory after the kernel, and we just checked that it's mapped and usable.
     // The information may already be there, but it's allowed to overlap with its copy. We don't use `info` after this.
     unsafe { ptr::copy(ptr, copy, size) };
     // SAFETY: this is the same information. Nothing will change it, since we only use the memory after it.
@@ -299,16 +312,16 @@ fn usable_regions<'a>(
         })
 }
 
-/// The free pages at the end of the zone of the kernel. They are used for the page tables until the buddy allocator is
+/// The free pages at the end of the zones of the kernel. They are used for the page tables until the buddy allocator is
 /// ready.
 struct BootstrapFrames(StepBy<Range<usize>>);
 
 impl BootstrapFrames {
     /// # Safety
-    /// This can only be called once. Nothing else can use the physical memory between `start` and the end of the zone of
-    /// the kernel.
-    unsafe fn new(start: usize) -> Self {
-        Self((start.next_multiple_of(PAGE_SIZE)..KERNEL_ZONE.end).step_by(PAGE_SIZE))
+    /// This can only be called once for this physical memory, and nothing else can use it. It has to end at a multiple of
+    /// the size of a page.
+    unsafe fn new(memory: Range<usize>) -> Self {
+        Self((memory.start.next_multiple_of(PAGE_SIZE)..memory.end).step_by(PAGE_SIZE))
     }
 }
 
@@ -383,8 +396,11 @@ fn memory_map_entry(region: Range<usize>) -> MemoryMapEntry {
 }
 
 /// Returns the physical memory to use for the state of the zones of the buddy allocator. This is at the end of the
-/// biggest region.
-fn zones_memory(regions: impl Iterator<Item = Range<usize>> + Clone) -> Range<usize> {
+/// biggest region, after `kernel_end`.
+fn zones_memory(
+    regions: impl Iterator<Item = Range<usize>> + Clone,
+    kernel_end: usize,
+) -> Range<usize> {
     let num_zones = <BuddyAllocator>::num_zones(regions.clone().map(memory_map_entry));
     let biggest_region = regions
         .max_by_key(|region| region.end - region.start)
@@ -395,19 +411,20 @@ fn zones_memory(regions: impl Iterator<Item = Range<usize>> + Clone) -> Range<us
     let size = (num_zones * size_of::<MemZone512>()).next_multiple_of(PAGE_SIZE);
     let start = end.saturating_sub(size);
     assert!(
-        start >= biggest_region.start.max(KERNEL_ZONE.end),
+        start >= biggest_region.start.max(kernel_end),
         "there isn't enough memory for the buddy allocator"
     );
     start..end
 }
 
-/// Creates the buddy allocator, and stores the state of its zones in `zones`.
+/// Creates the buddy allocator, and stores the state of its zones in `zones`. It can't allocate the `reserved` memory.
 ///
 /// # Safety
 /// This can only be called once. `zones` has to be mapped in the direct map, and nothing else can use it.
 unsafe fn create_buddy_allocator(
     regions: impl Iterator<Item = Range<usize>> + Clone,
     zones: Range<usize>,
+    reserved: Range<usize>,
 ) -> BuddyAllocator {
     // Remove the memory of the zones from its region.
     let regions = regions.map(|region| {
@@ -427,7 +444,7 @@ unsafe fn create_buddy_allocator(
             zones.len() / size_of::<MemZone512>(),
         )
     };
-    BuddyAllocator::new(zones, regions, KERNEL_ZONE).expect("cannot create the buddy allocator")
+    BuddyAllocator::new(zones, regions, reserved).expect("cannot create the buddy allocator")
 }
 
 /// Returns the physical address of the P4 table that the CPU is using.
@@ -650,7 +667,7 @@ pub fn paging_self_test() {
 
     // The direct map and the kernel aren't in the memory that we can change.
     for start in [DIRECT_MAP.start, KERNEL_VMA] {
-        let phys_addr = KERNEL_ZONE.start + 0x1234;
+        let phys_addr = KERNEL_START + 0x1234;
         assert_eq!(translate(start + phys_addr), Ok(phys_addr));
         assert_eq!(
             unsafe { unmap::<MemZone512>(start) },
@@ -664,6 +681,14 @@ pub fn paging_self_test() {
     assert!(translate(KERNEL_STACK_GUARD.start).is_err());
     free(page);
 
-    // The rest of the physical memory is only in the direct map.
-    assert!(translate(KERNEL_VMA + KERNEL_ZONE.end).is_err());
+    // All of the zones of the kernel are mapped. The rest of the physical memory is only in the direct map.
+    let memory = MEMORY.lock();
+    let memory = memory.as_ref().expect("the memory isn't initialized");
+    let kernel_end = memory.kernel_zones.end;
+    let address_space = &memory.address_space;
+    assert_eq!(
+        address_space.translate(KERNEL_VMA + kernel_end - 1),
+        Ok(kernel_end - 1)
+    );
+    assert!(address_space.translate(KERNEL_VMA + kernel_end).is_err());
 }
