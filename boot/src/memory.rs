@@ -2,7 +2,7 @@
 //!
 //! The virtual memory of the kernel is split in three parts:
 //! - [`DIRECT_MAP`] contains all of the usable physical memory, see [`phys_to_virt`].
-//! - [`VIRTUAL_MEMORY`] is used to map pages, see [`map`].
+//! - [`VIRTUAL_MEMORY`] is used to map pages, see [`map`]. It's followed by the stack of the kernel.
 //! - [`KERNEL_VMA`] contains the kernel and the VGA buffer. `boot/paging.s` maps the first GiB of physical
 //!   memory there, and [`init`] only keeps the first 4MiB.
 //!
@@ -40,8 +40,8 @@ const GIB: usize = 1 << 30;
 
 /// The maximum amount of physical memory that the kernel can use, which has to be a power of two. The rest is ignored.
 ///
-/// This can be changed to support bigger computers. It only reserves virtual addresses: [`DIRECT_MAP`] and
-/// [`VIRTUAL_MEMORY`] both have this size.
+/// This can be changed to support bigger computers. It only reserves virtual addresses: this is the size of
+/// [`DIRECT_MAP`], and of [`VIRTUAL_MEMORY`] with the stack of the kernel.
 const MAX_PHYSICAL_MEMORY: usize = 256 * GIB;
 
 /// The virtual address at which the kernel is mapped. Has to match `link.ld`.
@@ -57,7 +57,11 @@ const MAPPINGS_END: usize = 0xffff_ff80_0000_0000;
 const DIRECT_MAP: Range<usize> =
     MAPPINGS_END - 2 * MAX_PHYSICAL_MEMORY..MAPPINGS_END - MAX_PHYSICAL_MEMORY;
 /// The virtual memory in which the kernel can map pages.
-pub const VIRTUAL_MEMORY: Range<usize> = DIRECT_MAP.end..MAPPINGS_END;
+pub const VIRTUAL_MEMORY: Range<usize> = DIRECT_MAP.end..KERNEL_STACK_GUARD.start;
+/// The page below the stack of the kernel. It's never mapped, to detect the stack overflows.
+pub const KERNEL_STACK_GUARD: Range<usize> = KERNEL_STACK.start - PAGE_SIZE..KERNEL_STACK.start;
+const KERNEL_STACK: Range<usize> = MAPPINGS_END - KERNEL_STACK_SIZE..MAPPINGS_END;
+const KERNEL_STACK_SIZE: usize = 64 << 10;
 
 /// The first address of the second half of the virtual memory. The first half is for the user programs.
 const KERNEL_HALF_START: usize = 0xffff_8000_0000_0000;
@@ -452,6 +456,29 @@ pub fn map<P: Page>(
         .map(&mut memory.buddy_allocator, virt_addr, frame, flags)
 }
 
+/// Maps the stack of the kernel and returns its top. This can only be called once.
+pub fn map_kernel_stack() -> usize {
+    let mut memory = MEMORY.lock();
+    let memory = memory.as_mut().expect("the memory isn't initialized");
+    for virt_addr in KERNEL_STACK.step_by(PAGE_SIZE) {
+        let frame = memory
+            .buddy_allocator
+            .alloc::<MemCell>()
+            .expect("there isn't enough memory for the stack");
+        // SAFETY: we own the frame, and this memory is only used for the stack.
+        unsafe {
+            memory.address_space.map_unowned::<MemCell>(
+                &mut memory.buddy_allocator,
+                virt_addr,
+                frame.into_addr(),
+                PageFlags::READ_WRITE,
+            )
+        }
+        .expect("cannot map the stack");
+    }
+    KERNEL_STACK.end
+}
+
 /// Unmaps a page that was mapped with [`map`], and returns its physical memory.
 ///
 /// # Safety
@@ -604,6 +631,13 @@ pub fn paging_self_test() {
             Err(MapError::InvalidAddress)
         );
     }
+    // Nothing can be mapped below the stack.
+    let page = alloc::<MemCell>().unwrap();
+    let (error, page) = map(KERNEL_STACK_GUARD.start, page, PageFlags::READ_WRITE).unwrap_err();
+    assert_eq!(error, MapError::InvalidAddress);
+    assert!(translate(KERNEL_STACK_GUARD.start).is_err());
+    free(page);
+
     // The rest of the physical memory is only in the direct map.
     assert!(translate(KERNEL_VMA + KERNEL_ZONE.end).is_err());
 }

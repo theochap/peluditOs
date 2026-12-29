@@ -13,6 +13,7 @@ use pelu_graphics::{VGA_STATE, clear_screen, kprintln};
 
 mod faults;
 mod memory;
+mod stack;
 
 /// The entrypoint of the kernel, called by `boot/long-mode-entry.s`.
 ///
@@ -30,6 +31,12 @@ pub extern "C" fn kmain(multiboot_info: usize) -> ! {
 
     // SAFETY: the address comes from the bootloader, and we only call this once.
     unsafe { memory::init(multiboot_info) };
+
+    stack::run(main)
+}
+
+/// The rest of the kernel, which doesn't use the stack of the boot code.
+extern "C" fn main() -> ! {
     memory::self_test();
     kprintln!("Physical memory allocator ready!");
     memory::heap_self_test();

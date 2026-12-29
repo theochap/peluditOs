@@ -63,6 +63,7 @@ cargo clippy --tests
 5. **Kernel Entry** (`boot/src/main.rs:kmain`): Rust kernel main function
 6. **Fault Handlers** (`boot/src/faults.rs`): Loads the tables of `crates/interrupts`. This is done first, because a fault resets the computer without them
 7. **Memory** (`boot/src/memory.rs`): Maps the physical memory in the direct map, and gives the multiboot2 memory map (parsed by `crates/multiboot`) to the buddy allocator. The kernel and the bootstrap allocator use the physical memory from 2MB to 4MB, which is all that stays mapped at `KERNEL_VMA`
+8. **Kernel Stack** (`boot/src/stack.rs`): Continues with `main`, on a stack followed by a page that is never mapped. An overflow causes a double fault, which is handled on the backup stack
 
 ### Memory Management Architecture
 
@@ -119,5 +120,5 @@ The mistakes that shouldn't compile are tested with `compile_fail` doc tests. Th
 - Image format: ISO with both BIOS and UEFI support
 - Virtual memory, with 4-level paging. The size of the first two ranges is `MAX_PHYSICAL_MEMORY` (in `boot/src/memory.rs`), these are the addresses for 256GB:
   - `0xffffff0000000000` (`DIRECT_MAP`): the usable physical memory, up to `MAX_PHYSICAL_MEMORY`. Use `memory::phys_to_virt` to access a physical address
-  - `0xffffff4000000000` (`VIRTUAL_MEMORY`): pages mapped with `memory::map`
+  - `0xffffff4000000000` (`VIRTUAL_MEMORY`): pages mapped with `memory::map`. The last 64KB are the stack of the kernel, after its guard page
   - `0xffffffff80000000` (`KERNEL_VMA`): the kernel and the VGA buffer (4MB)

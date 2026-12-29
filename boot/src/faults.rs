@@ -9,11 +9,11 @@ use core::fmt::Write;
 use pelu_graphics::{VGA_STATE, kprintln};
 use pelu_interrupts::{
     BackupStack, FaultFrame, Handler, Idt, Segments, breakpoint,
-    faults::{Breakpoint, Fault, FaultInfo, NoInfo},
+    faults::{Breakpoint, DoubleFault, DoubleFaultInfo, Fault, FaultInfo, NoInfo},
 };
 use spin::{Mutex, MutexGuard, Once};
 
-use crate::stop;
+use crate::{memory::KERNEL_STACK_GUARD, stop};
 
 /// The size of the stack used for the double faults, which only print a message.
 const BACKUP_STACK_SIZE: usize = 16 << 10;
@@ -28,6 +28,18 @@ impl<F: Fault> Handler<F> for Report {
         } else {
             stop(format_args!("{}\n{frame}", F::NAME))
         }
+    }
+}
+
+/// A stack overflow is a page fault that can't be handled, because the stack is full. This causes a double fault.
+struct ReportDoubleFault;
+
+impl Handler<DoubleFault> for ReportDoubleFault {
+    fn handle(frame: &FaultFrame, info: DoubleFaultInfo) -> ! {
+        if KERNEL_STACK_GUARD.contains(&info.page_fault_address()) {
+            stop(format_args!("Stack overflow\n{frame}"))
+        }
+        <Report as Handler<DoubleFault>>::handle(frame, info)
     }
 }
 
@@ -65,6 +77,7 @@ pub fn init() {
     IDT.call_once(|| {
         let mut idt = Idt::new::<Report>(backup_stack);
         idt.set::<Breakpoint, Continue>();
+        idt.set::<DoubleFault, ReportDoubleFault>();
         idt
     })
     .load();
