@@ -1,10 +1,7 @@
 use std::{cell::RefCell, collections::HashMap};
 
 use super::*;
-use crate::physical_alloc::{
-    buddy::BuddyAllocatorError,
-    memzone::{MemZone512, MemZoneExt},
-};
+use crate::physical_alloc::{buddy::BuddyAllocatorError, memzone::MemZone512};
 
 const KB: usize = 1 << 10;
 const MB: usize = 1 << 20;
@@ -39,9 +36,8 @@ impl TableAllocator {
     }
 }
 
-impl FrameAllocator for TableAllocator {
-    fn alloc<T: MemZoneExt>(&mut self) -> Result<Frame<T>, BuddyAllocatorError> {
-        assert_eq!(T::SIZE, PAGE_SIZE);
+impl FrameAllocator<MemCell> for TableAllocator {
+    fn alloc(&mut self) -> Result<Frame<MemCell>, BuddyAllocatorError> {
         let index = self
             .used
             .iter()
@@ -51,7 +47,7 @@ impl FrameAllocator for TableAllocator {
         Ok(unsafe { Frame::from_addr(TABLES + index * PAGE_SIZE) })
     }
 
-    fn free<T: MemZoneExt>(&mut self, frame: Frame<T>) -> Result<(), BuddyAllocatorError> {
+    fn free(&mut self, frame: Frame<MemCell>) -> Result<(), BuddyAllocatorError> {
         let index = (frame.into_addr() - TABLES) / PAGE_SIZE;
         assert!(self.used[index]);
         self.used[index] = false;
@@ -81,7 +77,7 @@ impl Setup {
     fn new(num_tables: usize, range: Range<usize>) -> Self {
         let mut allocator = TableAllocator::new(num_tables);
         let phys_offset = allocator.phys_offset();
-        let p4_addr = allocator.alloc::<MemCell>().unwrap().into_addr();
+        let p4_addr = allocator.alloc().unwrap().into_addr();
 
         let address_space = unsafe {
             ((p4_addr + phys_offset) as *mut [u64; 512]).write([0; 512]);

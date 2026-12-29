@@ -46,7 +46,7 @@ pub trait Page: MemZoneExt {
     /// Adds the page to the tables, after creating the ones that are missing.
     fn set(
         address_space: &mut AddressSpace,
-        allocator: &mut impl FrameAllocator,
+        allocator: &mut impl FrameAllocator<MemCell>,
         virt_addr: usize,
         phys_addr: usize,
         flags: PageFlags,
@@ -60,7 +60,7 @@ pub trait Page: MemZoneExt {
 impl Page for MemCell {
     fn set(
         address_space: &mut AddressSpace,
-        allocator: &mut impl FrameAllocator,
+        allocator: &mut impl FrameAllocator<MemCell>,
         virt_addr: usize,
         phys_addr: usize,
         flags: PageFlags,
@@ -90,7 +90,7 @@ impl Page for MemCell {
 impl Page for MemZone512 {
     fn set(
         address_space: &mut AddressSpace,
-        allocator: &mut impl FrameAllocator,
+        allocator: &mut impl FrameAllocator<MemCell>,
         virt_addr: usize,
         phys_addr: usize,
         flags: PageFlags,
@@ -136,13 +136,11 @@ fn find_table<const NUM_ENTRIES: usize, Inner: VirtualMemCellExt>(
 /// Returns the table that a cell points to, after creating it if there isn't one.
 fn create_table<'a, const NUM_ENTRIES: usize, Inner: VirtualMemCellExt>(
     cell: &'a mut VirtualMemCell<VirtualMemTable<NUM_ENTRIES, Inner>>,
-    allocator: &mut impl FrameAllocator,
+    allocator: &mut impl FrameAllocator<MemCell>,
     phys_offset: usize,
 ) -> Result<&'a mut VirtualMemTable<NUM_ENTRIES, Inner>, MapError> {
     if !cell.is_present() {
-        let frame = allocator
-            .alloc::<MemCell>()
-            .map_err(|_| MapError::OutOfMemory)?;
+        let frame = allocator.alloc().map_err(|_| MapError::OutOfMemory)?;
         let phys_addr = frame.into_addr();
         // SAFETY: we own this memory. An empty table only contains zeros.
         unsafe {
@@ -237,7 +235,7 @@ impl AddressSpace {
 
     fn create_p2_table(
         &mut self,
-        allocator: &mut impl FrameAllocator,
+        allocator: &mut impl FrameAllocator<MemCell>,
         virt_addr: usize,
     ) -> Result<&mut X86P2, MapError> {
         let phys_offset = self.phys_offset;
@@ -247,7 +245,7 @@ impl AddressSpace {
 
     fn set_page<P: Page>(
         &mut self,
-        allocator: &mut impl FrameAllocator,
+        allocator: &mut impl FrameAllocator<MemCell>,
         virt_addr: usize,
         phys_addr: usize,
         flags: PageFlags,
@@ -269,7 +267,7 @@ impl AddressSpace {
     /// The allocator is used to create the missing page tables. The frame is returned if there is an error.
     pub fn map<P: Page>(
         &mut self,
-        allocator: &mut impl FrameAllocator,
+        allocator: &mut impl FrameAllocator<MemCell>,
         virt_addr: usize,
         frame: Frame<P>,
         flags: PageFlags,
@@ -311,7 +309,7 @@ impl AddressSpace {
     /// something else.
     pub unsafe fn map_unowned<P: Page>(
         &mut self,
-        allocator: &mut impl FrameAllocator,
+        allocator: &mut impl FrameAllocator<MemCell>,
         virt_addr: usize,
         phys_addr: usize,
         flags: PageFlags,

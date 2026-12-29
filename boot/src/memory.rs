@@ -264,14 +264,10 @@ pub unsafe fn init(multiboot_info: usize) {
 /// Creates the page tables before the buddy allocator is ready, in the memory of the bootstrap allocator.
 struct BootstrapFrames<'a>(&'a mut KMalloc);
 
-impl FrameAllocator for BootstrapFrames<'_> {
-    fn alloc<Zone: MemZoneExt>(&mut self) -> Result<Frame<Zone>, BuddyAllocatorError> {
+impl FrameAllocator<MemCell> for BootstrapFrames<'_> {
+    fn alloc(&mut self) -> Result<Frame<MemCell>, BuddyAllocatorError> {
         #[repr(align(4096))]
         struct AlignedPage(#[expect(unused)] [u8; PAGE_SIZE]);
-
-        if Zone::SIZE != PAGE_SIZE {
-            return Err(BuddyAllocatorError::SizeInvalid);
-        }
 
         let page = self
             .0
@@ -281,7 +277,7 @@ impl FrameAllocator for BootstrapFrames<'_> {
         Ok(unsafe { Frame::from_addr(page.as_ptr() as usize - KERNEL_VMA) })
     }
 
-    fn free<Zone: MemZoneExt>(&mut self, _frame: Frame<Zone>) -> Result<(), BuddyAllocatorError> {
+    fn free(&mut self, _frame: Frame<MemCell>) -> Result<(), BuddyAllocatorError> {
         // Creating the direct map doesn't free anything, so we don't have to use the memory again.
         Ok(())
     }
@@ -293,17 +289,17 @@ impl FrameAllocator for BootstrapFrames<'_> {
 /// physical memory only needs one page.
 struct LowFrames<'a>(&'a mut BuddyAllocator);
 
-impl FrameAllocator for LowFrames<'_> {
-    fn alloc<Zone: MemZoneExt>(&mut self) -> Result<Frame<Zone>, BuddyAllocatorError> {
-        let frame = self.0.alloc::<Zone>()?;
-        if frame.addr() + Zone::SIZE > BOOT_MAPPED_MEMORY {
+impl FrameAllocator<MemCell> for LowFrames<'_> {
+    fn alloc(&mut self) -> Result<Frame<MemCell>, BuddyAllocatorError> {
+        let frame = self.0.alloc::<MemCell>()?;
+        if frame.addr() + PAGE_SIZE > BOOT_MAPPED_MEMORY {
             self.0.free(frame)?;
             return Err(BuddyAllocatorError::OutOfPhysicalMemoryPages);
         }
         Ok(frame)
     }
 
-    fn free<Zone: MemZoneExt>(&mut self, frame: Frame<Zone>) -> Result<(), BuddyAllocatorError> {
+    fn free(&mut self, frame: Frame<MemCell>) -> Result<(), BuddyAllocatorError> {
         self.0.free(frame)
     }
 }
@@ -311,7 +307,7 @@ impl FrameAllocator for LowFrames<'_> {
 /// Maps physical memory in [`DIRECT_MAP`], if it isn't already mapped.
 fn map_physical_memory(
     address_space: &mut AddressSpace,
-    allocator: &mut impl FrameAllocator,
+    allocator: &mut impl FrameAllocator<MemCell>,
     memory: Range<usize>,
 ) {
     let start = memory.start - memory.start % LARGE_PAGE_SIZE;

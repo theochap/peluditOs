@@ -184,12 +184,12 @@ impl<const SIZE: usize> BuddyAllocator<SIZE> {
     }
 }
 
-impl<const SIZE: usize> FrameAllocator<SIZE> for BuddyAllocator<SIZE> {
-    fn alloc<T: MemZoneExt<SIZE>>(&mut self) -> Result<Frame<T>, BuddyAllocatorError> {
+impl<const SIZE: usize, T: MemZoneExt<SIZE>> FrameAllocator<T> for BuddyAllocator<SIZE> {
+    fn alloc(&mut self) -> Result<Frame<T>, BuddyAllocatorError> {
         BuddyAllocator::alloc(self)
     }
 
-    fn free<T: MemZoneExt<SIZE>>(&mut self, frame: Frame<T>) -> Result<(), BuddyAllocatorError> {
+    fn free(&mut self, frame: Frame<T>) -> Result<(), BuddyAllocatorError> {
         BuddyAllocator::free(self, frame)
     }
 }
