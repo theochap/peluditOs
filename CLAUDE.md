@@ -6,6 +6,18 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 PeluditOS is an x86-64 operating system kernel written in Rust. The kernel uses a custom bootloader sequence that transitions from protected mode to long mode (64-bit) using multiboot2 protocol and Limine bootloader.
 
+## Design Principles
+
+PeluditOS insists on safety, and is meant to be open source so that other projects can reuse its components.
+
+1. **Stable Rust only**: No nightly features or compiler flags, ever. Use the latest stable version, and check that a feature is stable before using it
+2. **Catch bugs at compile time**: Use the types and the constant evaluation to find as many mistakes as possible, as early as possible. The mistakes that shouldn't compile need a `compile_fail` test
+3. **Avoid unsafe code**: It's only allowed when it can't be avoided, or when safe code would be too slow. This should be extremely rare, and is usually for the data structures that need concurrent access
+   - Isolate it in small modules, with a safe interface that can't be misused
+   - Explain why it's valid in a `SAFETY` comment
+   - Test it exhaustively
+4. **Write libraries**: The components are in separate crates that don't depend on the kernel, in `crates/`. They have generic interfaces, so that it's easy to replace or extend some of them
+
 ## Build Commands
 
 ### Kernel Building
