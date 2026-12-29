@@ -9,7 +9,6 @@ use crate::{
     free_list::FreeList,
     physical_alloc::{
         buddy::BuddyAllocator,
-        frame::Frame,
         memzone::{DEFAULT_MEM_CELL_SIZE, MemCell},
     },
 };
