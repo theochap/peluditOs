@@ -111,14 +111,11 @@ impl Heap {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{
-        kmalloc::KMalloc,
-        physical_alloc::memmap::{MemoryMap, MemoryMapEntry, MemoryMapKind},
-    };
+    use crate::physical_alloc::memmap::{MemoryMapEntry, MemoryMapKind};
 
     const MB: usize = 1 << 20;
 
-    /// Memory for `num_zones` zones of 2MB. The first zone is reserved, it contains the state of the zones.
+    /// Memory for `num_zones` zones of 2MB. The first zone is reserved.
     struct Memory {
         _memory: Vec<u64>,
         buddy_allocator: BuddyAllocator,
@@ -133,17 +130,17 @@ mod tests {
             let start = (memory.as_mut_ptr() as usize).next_multiple_of(2 * MB);
             let base_addr = 2 * MB;
 
-            let mut kmalloc = KMalloc::new(start, start + 2 * MB);
             let entry = MemoryMapEntry {
                 base_addr,
                 length: num_zones * 2 * MB,
                 kind: MemoryMapKind::Usable,
             };
-            let memmap = MemoryMap::new(entry, &mut kmalloc).unwrap();
+            let zones = Box::leak(Box::new_uninit_slice(num_zones));
+            let reserved = base_addr..base_addr + 2 * MB;
 
             Self {
                 _memory: memory,
-                buddy_allocator: BuddyAllocator::new(&mut kmalloc, memmap).unwrap(),
+                buddy_allocator: BuddyAllocator::new(zones, [entry].into_iter(), reserved).unwrap(),
                 heap: Heap::new(start - base_addr),
             }
         }

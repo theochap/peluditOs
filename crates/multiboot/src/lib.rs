@@ -161,6 +161,8 @@ mod tests {
         for max_size in [0, HEADER_SIZE - 1, HEADER_SIZE, QEMU_6G.len() - 1] {
             assert!(from_ptr(max_size).is_none());
         }
+        // Nothing is read if there isn't enough memory for the header.
+        assert!(unsafe { MultibootInfo::from_ptr(core::ptr::null(), 0) }.is_none());
     }
 
     #[test]

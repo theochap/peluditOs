@@ -1,14 +1,11 @@
-use core::ops::Range;
+use core::{mem::MaybeUninit, ops::Range};
 
-use crate::{
-    kmalloc::{Error, KMalloc},
-    physical_alloc::{
-        frame::{Frame, FrameAllocator},
-        memmap::{MemoryMap, MemoryMapEntry, MemoryMapKind},
-        memzone::{
-            DEFAULT_MEM_CELL_SIZE, FreeError, MemCell, MemZone, MemZone2, MemZone4, MemZone8,
-            MemZone16, MemZone32, MemZone64, MemZone128, MemZone256, MemZone512, MemZoneExt,
-        },
+use crate::physical_alloc::{
+    frame::{Frame, FrameAllocator},
+    memmap::{MemoryMapEntry, MemoryMapKind},
+    memzone::{
+        DEFAULT_MEM_CELL_SIZE, FreeError, MemCell, MemZone, MemZone2, MemZone4, MemZone8,
+        MemZone16, MemZone32, MemZone64, MemZone128, MemZone256, MemZone512, MemZoneExt,
     },
 };
 
@@ -23,6 +20,8 @@ pub struct BuddyAllocator<const SIZE: usize = DEFAULT_MEM_CELL_SIZE> {
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum BuddyAllocatorError {
+    /// The memory given to the allocator is too small for the state of all of the zones.
+    NotEnoughZones,
     OutOfPhysicalMemoryPages,
     OffsetInvalid,
     SizeInvalid,
@@ -53,43 +52,52 @@ impl<const SIZE: usize> BuddyAllocator<SIZE> {
 
     /// Creates a buddy allocator for the usable regions of the memory map.
     ///
-    /// The first zone of the region at the top of the memory map is reserved, because it contains the kernel. The
-    /// bootstrap allocator is only used here, to allocate the zones.
-    pub fn new(kbox_maker: &mut KMalloc, mut memmap: MemoryMap) -> Result<Self, Error> {
-        let Some(memmap_head) = memmap.head() else {
-            return Err(Error::OutOfMemory);
-        };
-        let reserved_addr = Self::zones_of(memmap_head).start;
+    /// `zones` is used to store the state of the zones, see [`Self::num_zones`] for its size. The zones that contain
+    /// some of the `reserved` memory are full, for example because they contain the kernel. The parts that aren't used
+    /// can be given back with [`Self::free`].
+    pub fn new(
+        zones: &'static mut [MaybeUninit<MemZone512<SIZE>>],
+        regions: impl Iterator<Item = MemoryMapEntry> + Clone,
+        reserved: Range<usize>,
+    ) -> Result<Self, BuddyAllocatorError> {
+        let all_zones = Self::all_zones(regions.clone());
+        let zones = zones
+            .get_mut(..all_zones.len() / Self::PAGE_SIZE)
+            .ok_or(BuddyAllocatorError::NotEnoughZones)?;
+        for zone in &mut *zones {
+            zone.write(MemZone::Full);
+        }
 
-        // Find the first and the last zones that we can use.
-        let (start_addr, end_addr) = memmap
-            .iter()
-            .map(Self::zones_of)
-            .filter(|zones| !zones.is_empty())
-            .fold((usize::MAX, 0), |(start, end), zones| {
-                (start.min(zones.start), end.max(zones.end))
-            });
-        let num_zones = end_addr.saturating_sub(start_addr) / Self::PAGE_SIZE;
-
-        let zones = kbox_maker.reserve_array::<MemZone512<SIZE>>(num_zones)?;
-        zones.fill_with(|| MemZone::Full);
         let buddy_allocator = Self {
-            zones,
-            start_addr,
+            // SAFETY: we just initialized all of the zones.
+            zones: unsafe { zones.assume_init_mut() },
+            start_addr: all_zones.start,
             first_free: 0,
         };
 
-        while let Some(region) = memmap.pop(kbox_maker) {
-            for addr in Self::zones_of(&region).step_by(Self::PAGE_SIZE) {
-                if addr != reserved_addr
-                    && let Some((index, _)) = buddy_allocator.find_zone(addr)
-                {
-                    buddy_allocator.zones[index] = MemZone::Free;
-                }
+        for addr in regions.flat_map(|region| Self::zones_of(&region).step_by(Self::PAGE_SIZE)) {
+            let is_reserved = addr < reserved.end && reserved.start < addr + Self::PAGE_SIZE;
+            if !is_reserved && let Some((index, _)) = buddy_allocator.find_zone(addr) {
+                buddy_allocator.zones[index] = MemZone::Free;
             }
         }
 
         Ok(buddy_allocator)
+    }
+
+    /// Returns the number of zones that [`Self::new`] needs for a memory map. This includes the ones between the
+    /// regions, that we can't use.
+    pub fn num_zones(regions: impl Iterator<Item = MemoryMapEntry>) -> usize {
+        Self::all_zones(regions).len() / Self::PAGE_SIZE
+    }
+
+    /// Returns the physical addresses from the first to the last zone that can be used in a memory map.
+    fn all_zones(regions: impl Iterator<Item = MemoryMapEntry>) -> Range<usize> {
+        regions
+            .map(|region| Self::zones_of(&region))
+            .filter(|zones| !zones.is_empty())
+            .reduce(|all, zones| all.start.min(zones.start)..all.end.max(zones.end))
+            .unwrap_or(0..0)
     }
 
     /// Returns the physical addresses of the zones that can be used in a memory region.
