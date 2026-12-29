@@ -64,3 +64,5 @@ SECTIONS
 ASSERT(__boot_end <= 4M, "the bootstrap code has to fit in the identity mapped memory")
 ASSERT(_start < 4M, "_start has to be identity mapped")
 ASSERT(kmain >= KERNEL_VMA, "the kernel has to be linked in the higher half")
+/* `KERNEL_ZONE` and `BOOTSTRAP_MEMORY` in `src/memory.rs` */
+ASSERT(__kernel_end - KERNEL_VMA + 64K <= 4M, "the kernel is too big, the first page tables have to fit between its end and 4 MiB")

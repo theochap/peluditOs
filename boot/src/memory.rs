@@ -50,6 +50,8 @@ const KERNEL_VMA: usize = 0xffff_ffff_8000_0000;
 const BOOT_MAPPED_MEMORY: usize = GIB;
 /// The physical memory that contains the kernel and the bootstrap allocator.
 const KERNEL_ZONE: Range<usize> = 2 << 20..4 << 20;
+/// The memory needed after the kernel for the first page tables. Has to match `link.ld`.
+const BOOTSTRAP_MEMORY: usize = 64 << 10;
 
 /// The first address of the last entry of the P4 table, which maps the kernel. The other mappings are before it.
 const MAPPINGS_END: usize = 0xffff_ff80_0000_0000;
@@ -77,6 +79,15 @@ const _: () = {
     assert!(
         MAX_PHYSICAL_MEMORY <= (MAPPINGS_END - KERNEL_HALF_START) / 2,
         "MAX_PHYSICAL_MEMORY is too big for the kernel half of the virtual memory"
+    );
+
+    // The first page tables map the first GiB, and the state of the zones of the buddy allocator. A P2 table maps 1GiB
+    // and a P3 table 512GiB. There is one more of each because the zones can cross a boundary.
+    let zones_size = MAX_PHYSICAL_MEMORY / LARGE_PAGE_SIZE * size_of::<MemZone512>();
+    let num_tables = 2 + zones_size.div_ceil(GIB) + 1 + zones_size.div_ceil(512 * GIB) + 1;
+    assert!(
+        num_tables * PAGE_SIZE <= BOOTSTRAP_MEMORY,
+        "BOOTSTRAP_MEMORY is too small for the first page tables"
     );
 };
 
@@ -160,20 +171,9 @@ pub fn phys_to_virt(phys_addr: usize) -> *mut u8 {
 /// `multiboot_info` has to be the physical address of the multiboot2 information. This function has to
 /// be called only once, since it overwrites the memory between the end of the kernel and 4MiB.
 pub unsafe fn init(multiboot_info: usize) {
-    assert!(
-        multiboot_info < BOOT_MAPPED_MEMORY,
-        "the multiboot information isn't mapped"
-    );
-    let info = unsafe { MultibootInfo::from_ptr((KERNEL_VMA + multiboot_info) as *const u8) }
-        .expect("invalid multiboot information");
-    let regions = info
-        .memory_map()
-        .expect("the bootloader didn't provide a memory map")
-        .filter(|region| region.usable)
-        .map(|region| {
-            let start = region.base_addr as usize;
-            start..start.saturating_add(region.length as usize)
-        });
+    // SAFETY: the caller guarantees that the address is valid, and that we only call this once.
+    let (info, info_end) = unsafe { copy_multiboot_info(multiboot_info) };
+    let regions = usable_regions(info);
 
     kprintln!("Usable memory:");
     for region in regions.clone() {
@@ -190,16 +190,9 @@ pub unsafe fn init(multiboot_info: usize) {
         .map(|region| region.start..region.end.min(MAX_PHYSICAL_MEMORY))
         .filter(|region| !region.is_empty());
 
-    // The bootstrap allocator uses the memory between the end of the kernel and the end of its zone.
-    let heap_start = &raw const __kernel_end as usize;
+    // The bootstrap allocator uses the memory between the multiboot information and the end of the zone of the kernel.
+    let heap_start = KERNEL_VMA + info_end;
     let heap_end = KERNEL_VMA + KERNEL_ZONE.end;
-    assert!(heap_start < heap_end, "the kernel is too big");
-
-    let info_range = info.as_bytes().as_ptr_range();
-    assert!(
-        info_range.end as usize <= heap_start || info_range.start as usize >= heap_end,
-        "the multiboot information overlaps with the bootstrap allocator"
-    );
 
     // The allocator drops the previous value of the memory it initializes, so it has to be zeroed.
     unsafe { ptr::write_bytes(heap_start as *mut u8, 0, heap_end - heap_start) };
@@ -249,7 +242,7 @@ pub unsafe fn init(multiboot_info: usize) {
 
     // From now on, the memory after the kernel is only accessed through the direct map.
     for phys_addr in (KERNEL_ZONE.end..BOOT_MAPPED_MEMORY).step_by(LARGE_PAGE_SIZE) {
-        // SAFETY: the kernel ends before this, and we don't need the multiboot information anymore.
+        // SAFETY: the kernel and the copy of the multiboot information end before this.
         unsafe { address_space.unmap_unowned::<MemZone512>(KERNEL_VMA + phys_addr) }
             .expect("the physical memory wasn't mapped during the boot");
     }
@@ -259,6 +252,59 @@ pub unsafe fn init(multiboot_info: usize) {
         heap: Heap::new(DIRECT_MAP.start),
         address_space,
     });
+}
+
+/// Copies the multiboot2 information after the kernel, and returns it with the physical address of its end.
+///
+/// The bootloader can put it anywhere, including in the memory that we're about to use.
+///
+/// # Safety
+/// `phys_addr` has to be the physical address of the multiboot2 information. This can only be called once, before using
+/// the memory between the end of the kernel and the end of its zone.
+unsafe fn copy_multiboot_info(phys_addr: usize) -> (MultibootInfo<'static>, usize) {
+    assert!(
+        phys_addr < BOOT_MAPPED_MEMORY,
+        "the multiboot information isn't mapped"
+    );
+    let ptr = (KERNEL_VMA + phys_addr) as *const u8;
+    // SAFETY: the address is valid, and the memory is mapped until `BOOT_MAPPED_MEMORY`.
+    let info = unsafe { MultibootInfo::from_ptr(ptr, BOOT_MAPPED_MEMORY - phys_addr) }
+        .expect("invalid multiboot information");
+
+    // Check this before writing anything after the kernel.
+    assert!(
+        usable_regions(info)
+            .any(|region| { region.start <= KERNEL_ZONE.start && region.end >= KERNEL_ZONE.end }),
+        "the kernel isn't in usable memory"
+    );
+
+    let size = info.as_bytes().len();
+    let kernel_end = &raw const __kernel_end as usize - KERNEL_VMA;
+    assert!(
+        kernel_end + size + BOOTSTRAP_MEMORY <= KERNEL_ZONE.end,
+        "the multiboot information is too big"
+    );
+
+    let copy = (KERNEL_VMA + kernel_end) as *mut u8;
+    // SAFETY: nothing else uses the memory after the kernel, and we just checked that this is before the end of its zone.
+    // The information may already be there, but it's allowed to overlap with its copy. We don't use `info` after this.
+    unsafe { ptr::copy(ptr, copy, size) };
+    // SAFETY: this is the same information. Nothing will change it, since we only use the memory after it.
+    let info = unsafe { MultibootInfo::from_ptr(copy, size) }.expect("the copy is valid");
+    (info, kernel_end + size)
+}
+
+/// Returns the regions of the physical memory that the kernel can use.
+fn usable_regions<'a>(
+    info: MultibootInfo<'a>,
+) -> impl Iterator<Item = Range<usize>> + Clone + use<'a> {
+    info.memory_map()
+        .expect("the bootloader didn't provide a memory map")
+        .filter(|region| region.usable)
+        .map(|region| {
+            let start = region.base_addr as usize;
+            start..start.saturating_add(region.length as usize)
+        })
 }
 
 /// Creates the page tables before the buddy allocator is ready, in the memory of the bootstrap allocator.
