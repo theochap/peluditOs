@@ -31,7 +31,7 @@ impl VgaState {
         match char {
             '\n' => self.new_line(),
             '\r' => self.curr_coord.column = 0,
-            '\t' => self.curr_coord.column += 4,
+            '\t' => self.curr_coord.column = (self.curr_coord.column + 4).min(VGA_WIDTH),
             _ => {
                 // Ensure the character is a valid ASCII character
                 let char = if ('\x20'..='\x7F').contains(&char) {
@@ -48,17 +48,15 @@ impl VgaState {
 
     #[inline(always)]
     fn put_char(&mut self, char: Char) {
-        self.vga_buffer.put_char(char, self.curr_coord);
-
+        // Do this first, to never write outside of the screen.
         if self.curr_coord.column >= VGA_WIDTH {
-            self.curr_coord.column = 0;
-            self.curr_coord.row += 1;
+            self.new_line();
         }
-
         if self.curr_coord.row >= VGA_HEIGHT {
-            self.curr_coord.row = 0;
+            self.clear_screen();
         }
 
+        self.vga_buffer.put_char(char, self.curr_coord);
         self.curr_coord.column += 1;
     }
 
@@ -81,14 +79,14 @@ impl Write for VgaState {
 #[macro_export]
 macro_rules! kprint {
     ($($arg:tt)*) => {
-        write!($crate::vga::VGA_STATE.lock(), $($arg)*).unwrap();
+        write!($crate::VGA_STATE.lock(), $($arg)*).unwrap()
     };
 }
 
 #[macro_export]
 macro_rules! kprintln {
     ($($arg:tt)*) => {
-        writeln!($crate::VGA_STATE.lock(), $($arg)*).unwrap();
+        writeln!($crate::VGA_STATE.lock(), $($arg)*).unwrap()
     };
 }
 
