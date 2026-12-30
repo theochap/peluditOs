@@ -34,8 +34,8 @@ use pelu_alloc::{
     },
 };
 use pelu_graphics::kprintln;
+use pelu_interrupts::InterruptMutex;
 use pelu_multiboot::MultibootInfo;
-use spin::Mutex;
 
 const GIB: usize = 1 << 30;
 
@@ -108,7 +108,8 @@ struct Memory {
     kernel_zones: Range<usize>,
 }
 
-static MEMORY: Mutex<Option<Memory>> = Mutex::new(None);
+/// The handlers of the interrupts can also allocate memory, so this has to be an [`InterruptMutex`].
+static MEMORY: InterruptMutex<Option<Memory>> = InterruptMutex::new(None);
 
 /// The allocator used by the `alloc` crate.
 struct KernelAllocator;

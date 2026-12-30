@@ -1,6 +1,7 @@
 use core::ptr::write_volatile;
 
-use spin::{Lazy, Mutex};
+use pelu_interrupts::InterruptMutex;
+use spin::Lazy;
 
 /// The VGA buffer is at the physical address 0xb8000, which the kernel maps in the higher half.
 const VGA_BUFFER_ADDRESS: *mut u8 = 0xffff_ffff_800b_8000 as *mut u8;
@@ -69,8 +70,9 @@ pub struct VgaState {
 }
 
 // TODO: Once we have a proper scheduler, use that instead of a spinlock.
-pub static VGA_STATE: Lazy<Mutex<VgaState>> = Lazy::new(|| {
-    Mutex::new(VgaState {
+/// The handlers of the interrupts can also print something, so this has to be an [`InterruptMutex`].
+pub static VGA_STATE: Lazy<InterruptMutex<VgaState>> = Lazy::new(|| {
+    InterruptMutex::new(VgaState {
         curr_coord: Coord { row: 0, column: 0 },
         // SAFETY: We know that the VGA buffer is mapped at VGA_BUFFER_ADDRESS and that the vga buffer size is 80x25
         // so we can safely cast the pointer to a VgaBuffer.
