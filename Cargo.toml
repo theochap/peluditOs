@@ -12,6 +12,7 @@ members = [
     "crates/interrupts",
     "crates/apic",
     "crates/acpi",
+    "crates/keyboard",
 ]
 
 exclude = [
@@ -26,3 +27,4 @@ pelu-multiboot = { path = "crates/multiboot" }
 pelu-interrupts = { path = "crates/interrupts" }
 pelu-apic = { path = "crates/apic" }
 pelu-acpi = { path = "crates/acpi" }
+pelu-keyboard = { path = "crates/keyboard" }
