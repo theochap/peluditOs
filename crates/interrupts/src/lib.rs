@@ -1,12 +1,13 @@
-//! Fault handling for x86-64 kernels.
+//! Fault and interrupt handling for x86-64 kernels.
 //!
+//! # Faults
 //! The mistakes that would normally crash the computer when a fault happens don't compile:
 //! - Each fault is a type (see [`faults`]), which defines what its [`Handler`] receives, if it can return, and which
 //!   stack it uses.
 //! - An [`Idt`] always has a handler for every fault.
 //! - An [`Ist`] is the proof that a backup stack is ready. It's required to create an [`Idt`].
 //!
-//! This doesn't depend on the rest of the kernel. All of the unsafe code is in the `cpu` module.
+//! This doesn't depend on the rest of the kernel. The unsafe code is isolated in the `cpu` and `registers` modules.
 //!
 //! ```no_run
 //! use pelu_interrupts::{BackupStack, FaultFrame, Handler, Idt, Segments, faults::{Breakpoint, Fault, NoInfo}};
@@ -32,6 +33,34 @@
 //!     idt.load();
 //! }
 //! ```
+//!
+//! # Interrupts
+//! The interrupts of the devices are sent by an [`InterruptController`], which is chosen at compile time. This crate
+//! doesn't contain any: they are drivers, which can be in other crates.
+//! - [`Idt::load_with_interrupts`] adds the handlers for a controller, and returns the proof that they are ready.
+//! - [`Interrupts::new`] needs this proof. It sets up the controller, and enables the interrupts.
+//! - The data that is also used by the handlers has to be in an [`InterruptMutex`].
+//!
+//! ```no_run
+//! use core::time::Duration;
+//! use pelu_interrupts::{Idt, InterruptController, InterruptHandler, Interrupts, MapRegisters, Timer};
+//!
+//! /// Runs for each tick of the timer.
+//! struct Tick;
+//! impl<T: Timer> InterruptHandler<T> for Tick {
+//!     fn handle() {}
+//! }
+//!
+//! fn init<C: InterruptController>(
+//!     idt: &'static mut Idt,
+//!     memory: &mut impl MapRegisters,
+//! ) -> Result<Interrupts<C>, C::Error> {
+//!     let idt = idt.load_with_interrupts::<C, Tick>();
+//!     let mut interrupts = Interrupts::new(idt, memory)?;
+//!     interrupts.timer.start(Duration::from_millis(10)).expect("unsupported period");
+//!     Ok(interrupts)
+//! }
+//! ```
 #![no_std]
 #![cfg(target_arch = "x86_64")]
 #![deny(unsafe_code)]
@@ -39,18 +68,28 @@
 #[cfg(test)]
 extern crate std;
 
+mod controller;
 #[expect(unsafe_code)]
 mod cpu;
 pub mod faults;
 mod frame;
 mod idt;
+mod lock;
+#[expect(unsafe_code)]
+mod registers;
 mod segments;
 
 #[cfg(test)]
 #[expect(unsafe_code, reason = "the tests do the same things as the CPU")]
 mod tests;
 
-pub use cpu::breakpoint;
+pub use controller::{
+    FIRST_VECTOR, Interrupt, InterruptController, InterruptEntry, InterruptHandler, Interrupts,
+    LoadedIdt, Timer, UnsupportedPeriod,
+};
+pub use cpu::{breakpoint, halt, wait_for_interrupt};
 pub use frame::FaultFrame;
 pub use idt::{Handler, Idt};
+pub use lock::{InterruptMutex, InterruptMutexGuard, InterruptsDisabled};
+pub use registers::{MapRegisters, Register, Registers};
 pub use segments::{BackupStack, CurrentStack, Ist, Segments, StackFor};

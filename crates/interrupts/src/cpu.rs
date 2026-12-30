@@ -1,13 +1,12 @@
-//! The instructions that can't be written in Rust. This is the only module of the crate that contains unsafe code.
+//! The instructions that can't be written in Rust. Most of the unsafe code of the crate is here.
 //!
 //! The safe functions can't corrupt the memory, whatever their arguments are. At worst, the CPU resets.
 
 use core::arch::{asm, naked_asm};
 
 use crate::{
-    faults::{Fault, FaultInfo},
     frame::FaultFrame,
-    idt::{Handler, Idt},
+    idt::Idt,
     segments::{CODE_SELECTOR, Gdt, TSS_SELECTOR},
 };
 
@@ -60,8 +59,9 @@ pub(crate) fn load_segments(gdt: &'static mut Gdt) {
 /// Replaces the IDT.
 pub(crate) fn load_idt(idt: &'static Idt) {
     let pointer = TablePointer::new(&raw const *idt);
-    // SAFETY: the table is never freed or changed. Its entries come from `Idt::set`, so they contain valid stubs. The
-    // code segment and the backup stack are ready, because `Idt::new` needs the proof returned by `Segments::load`.
+    // SAFETY: the table is never freed or changed. All of its entries contain valid stubs, because they can only be set
+    // by the functions of `Idt`. The code segment and the backup stack are ready, because `Idt::new` needs the proof
+    // returned by `Segments::load`.
     unsafe { asm!("lidt [{}]", in(reg) &pointer, options(readonly, nostack, preserves_flags)) };
 }
 
@@ -79,15 +79,73 @@ pub fn breakpoint() {
     unsafe { asm!("int3") };
 }
 
-/// The code that the CPU runs when there is a fault: it saves the registers, calls the handler and restores them.
+/// Disables the interrupts of the devices, and returns whether they were enabled.
+///
+/// The compiler can't move memory accesses across this.
+#[cfg(not(test))]
+pub(crate) fn disable_interrupts() -> bool {
+    const INTERRUPT_FLAG: u64 = 1 << 9;
+    let flags: u64;
+    // SAFETY: this only changes the interrupt flag.
+    unsafe { asm!("pushfq", "pop {}", "cli", out(reg) flags) };
+    flags & INTERRUPT_FLAG != 0
+}
+
+/// Enables the interrupts of the devices. The compiler can't move memory accesses across this.
+///
+/// The CPU resets if there is an interrupt before the IDT is loaded.
+#[cfg(not(test))]
+pub(crate) fn enable_interrupts() {
+    // SAFETY: the stubs restore all of the registers. They only use the stack below the current function, because the
+    // kernel is compiled without the red zone.
+    unsafe { asm!("sti") };
+}
+
+/// The tests can't change the interrupt flag, so they use this one.
+#[cfg(test)]
+pub(crate) static FAKE_INTERRUPT_FLAG: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
+
+#[cfg(test)]
+pub(crate) fn disable_interrupts() -> bool {
+    FAKE_INTERRUPT_FLAG.swap(false, core::sync::atomic::Ordering::Relaxed)
+}
+
+#[cfg(test)]
+pub(crate) fn enable_interrupts() {
+    FAKE_INTERRUPT_FLAG.store(true, core::sync::atomic::Ordering::Relaxed);
+}
+
+/// Stops the CPU until the next interrupt.
+pub fn wait_for_interrupt() {
+    // SAFETY: the stubs restore all of the registers.
+    unsafe { asm!("hlt") };
+}
+
+/// Stops the CPU forever.
+pub fn halt() -> ! {
+    // SAFETY: this doesn't access any memory. The non-maskable interrupts can't be disabled, so stop again after them.
+    unsafe { asm!("cli", "2:", "hlt", "jmp 2b", options(noreturn)) }
+}
+
+/// What to run for a fault or for an interrupt. See [`stub`].
+pub(crate) trait Stub {
+    /// Whether the CPU pushes an error code.
+    const HAS_ERROR_CODE: bool;
+
+    extern "C" fn handle(frame: &FaultFrame);
+}
+
+/// The code that the CPU runs when there is a fault or an interrupt: it saves the registers, calls the handler and
+/// restores them.
 ///
 /// The CPU aligns the stack to 16 bytes before pushing `ss`, `rsp`, `rflags`, `cs`, `rip` and sometimes an error code.
 /// The other registers are pushed in the reverse order of [`FaultFrame`].
 ///
 /// # Safety
-/// This can't be called, it can only be used in the entry of the fault `F` in the IDT.
+/// This can't be called, it can only be used in the entry of the IDT that `S` was made for.
 #[unsafe(naked)]
-pub(crate) unsafe extern "custom" fn stub<F: Fault, H: Handler<F>>() {
+pub(crate) unsafe extern "custom" fn stub<S: Stub>() {
     naked_asm!(
         // Always have an error code, to use the same frame for all of the faults.
         ".if {has_error_code} == 0",
@@ -133,14 +191,7 @@ pub(crate) unsafe extern "custom" fn stub<F: Fault, H: Handler<F>>() {
         // Remove the error code.
         "add rsp, 8",
         "iretq",
-        has_error_code = const F::Info::HAS_ERROR_CODE as u8,
-        handle = sym handle::<F, H>,
+        has_error_code = const S::HAS_ERROR_CODE as u8,
+        handle = sym S::handle,
     )
-}
-
-/// Called by [`stub`].
-extern "C" fn handle<F: Fault, H: Handler<F>>(frame: &FaultFrame) {
-    // Do this first, another page fault would overwrite the address of this one.
-    let info = F::Info::read(frame.error_code);
-    H::handle(frame, info);
 }

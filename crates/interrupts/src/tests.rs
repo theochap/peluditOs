@@ -2,14 +2,24 @@ use core::{
     arch::{asm, naked_asm},
     cell::Cell,
     hint::black_box,
+    marker::PhantomData,
     mem::{offset_of, transmute},
+    ptr::NonNull,
+    sync::atomic::Ordering,
+    time::Duration,
 };
-use std::{format, panic::catch_unwind, string::String, thread_local, vec::Vec};
+use std::{
+    boxed::Box, format, panic::catch_unwind, string::String, sync::Mutex, thread_local, vec::Vec,
+};
 
 use crate::{
-    FaultFrame, Handler, Idt, Ist, Segments, cpu,
+    FaultFrame, Handler, Idt, Interrupt, InterruptController, InterruptEntry, InterruptHandler,
+    InterruptMutex, Interrupts, InterruptsDisabled, Ist, LoadedIdt, MapRegisters, Register,
+    Registers, Segments, Timer, UnsupportedPeriod,
+    controller::check_interrupts,
+    cpu::{self, FAKE_INTERRUPT_FLAG},
     faults::*,
-    idt::Entry,
+    idt::{Entry, FaultStub},
     segments::{CODE_DESCRIPTOR, CODE_SELECTOR, TSS_SELECTOR, Tss, tss_descriptor},
 };
 
@@ -137,13 +147,13 @@ fn test_idt() {
             None => assert_eq!(*entry, Entry::EMPTY),
         }
     }
-    let stub = cpu::stub::<DoubleFault, Stop> as *const ();
+    let stub = cpu::stub::<FaultStub<DoubleFault, Stop>> as *const ();
     assert_eq!(decode(idt.0[8]).0, stub.addr() as u64);
 
     // This only changes one of them.
     let previous = idt.0;
     idt.set::<PageFault, Other>();
-    let stub = cpu::stub::<PageFault, Other> as *const ();
+    let stub = cpu::stub::<FaultStub<PageFault, Other>> as *const ();
     assert_eq!(decode(idt.0[14]).0, stub.addr() as u64);
     let changed: Vec<usize> = (0..256).filter(|&i| idt.0[i] != previous[i]).collect();
     assert_eq!(changed, [14]);
@@ -191,7 +201,7 @@ fn test_tss_descriptor() {
 
 /// The registers before and after a fault: the 15 general purpose registers in the order of [`FaultFrame`], followed by
 /// `rip`, `cs`, `rflags`, `rsp` and `ss`.
-type Registers = [u64; 20];
+type CpuRegisters = [u64; 20];
 
 const RFLAGS: usize = 17;
 const DIRECTION_FLAG: u64 = 1 << 10;
@@ -206,7 +216,7 @@ const DIRECTION_FLAG: u64 = 1 << 10;
 /// `stub` has to be a stub. `has_error_code` has to be 1 if its fault has an error code, and 0 otherwise.
 #[unsafe(naked)]
 unsafe extern "C" fn raise(
-    registers: &mut Registers,
+    registers: &mut CpuRegisters,
     stub: *const (),
     has_error_code: u64,
     error_code: u64,
@@ -296,23 +306,30 @@ unsafe extern "C" fn raise(
 }
 
 /// Raises a fault, and checks that the registers don't change.
-fn raise_and_check<F: Fault, H: Handler<F>>(error_code: u64) -> Registers {
-    let mut registers = Registers::default();
+fn raise_and_check<F: Fault, H: Handler<F>>(error_code: u64) -> CpuRegisters {
+    let stub = cpu::stub::<FaultStub<F, H>> as *const ();
+    // SAFETY: we have the same type for the fault and for the error code.
+    unsafe { run_stub(F::VECTOR, stub, F::Info::HAS_ERROR_CODE, error_code) }
+}
+
+/// Runs a stub, and checks that the registers don't change.
+///
+/// # Safety
+/// Same as [`raise`].
+unsafe fn run_stub(
+    vector: u8,
+    stub: *const (),
+    has_error_code: bool,
+    error_code: u64,
+) -> CpuRegisters {
+    let mut registers = CpuRegisters::default();
     for (i, register) in registers[..15].iter_mut().enumerate() {
-        *register = 0x0101_0101_0101_0101 * (i as u64 + 1) + F::VECTOR as u64;
+        *register = 0x0101_0101_0101_0101 * (i as u64 + 1) + vector as u64;
     }
     let before = registers;
 
-    let stub = cpu::stub::<F, H> as *const ();
-    // SAFETY: we have the same type for the fault and for the error code.
-    unsafe {
-        raise(
-            &mut registers,
-            stub,
-            F::Info::HAS_ERROR_CODE.into(),
-            error_code,
-        )
-    };
+    // SAFETY: guaranteed by the caller.
+    unsafe { raise(&mut registers, stub, has_error_code.into(), error_code) };
 
     assert_eq!(registers[..15], before[..15]);
     assert_ne!(registers[RFLAGS] & DIRECTION_FLAG, 0);
@@ -375,7 +392,7 @@ impl<F: Fault<Output = ()>> Handler<F> for Record {
 }
 
 /// Checks that a handler received the state of the CPU before the fault.
-fn check_call(call: &Call, vector: u8, registers: &Registers, error_code: u64) {
+fn check_call(call: &Call, vector: u8, registers: &CpuRegisters, error_code: u64) {
     assert_eq!(call.vector, vector);
     assert_eq!(call.rflags & DIRECTION_FLAG, 0);
     assert!(call.is_stack_aligned);
@@ -562,5 +579,269 @@ fn test_segment_info() {
         let info = SegmentInfo { error_code };
         assert_eq!(info.entry(), entry);
         assert_eq!(format!("{info}"), message);
+    }
+}
+
+thread_local! {
+    /// What the functions of the fake controller did.
+    static EVENTS: Cell<Vec<String>> = const { Cell::new(Vec::new()) };
+}
+
+fn add_event(event: &str) {
+    let mut events = EVENTS.take();
+    events.push(event.into());
+    EVENTS.set(events);
+}
+
+/// A controller that only stores what is called.
+struct FakeController;
+struct FakeTimer;
+struct Tick;
+
+impl InterruptController for FakeController {
+    type Timer = FakeTimer;
+    type Error = &'static str;
+
+    const INTERNAL_INTERRUPTS: &'static [InterruptEntry] = &[
+        InterruptEntry::ignored::<39>(),
+        InterruptEntry::ignored::<255>(),
+    ];
+
+    fn new(memory: &mut impl MapRegisters) -> Result<(Self, Self::Timer), Self::Error> {
+        assert!(!are_interrupts_enabled());
+        // SAFETY: the tests don't use the registers.
+        unsafe { memory.map_registers(0x1000) }.ok_or("not mapped")?;
+        Ok((Self, FakeTimer))
+    }
+}
+
+impl Interrupt for FakeTimer {
+    const VECTOR: u8 = 48;
+
+    fn end() {
+        add_event("end");
+    }
+}
+
+impl Timer for FakeTimer {
+    fn start(&mut self, period: Duration) -> Result<(), UnsupportedPeriod> {
+        Err(UnsupportedPeriod(period))
+    }
+}
+
+impl InterruptHandler<FakeTimer> for Tick {
+    fn handle() {
+        add_event("tick");
+        // Check the state of the CPU, and change the registers. The frame isn't used.
+        // SAFETY: the frame only contains integers.
+        <Record as Handler<Breakpoint>>::handle(&unsafe { core::mem::zeroed() }, NoInfo);
+    }
+}
+
+#[test]
+fn test_interrupt_stub() {
+    let timer = InterruptEntry::new::<FakeTimer, Tick>();
+    assert_eq!(timer.vector, 48);
+    // SAFETY: the interrupts don't have an error code.
+    unsafe { run_stub(48, timer.stub as *const (), false, 0) };
+    // The controller is only told after the handler.
+    assert_eq!(EVENTS.take(), ["tick", "end"]);
+    let calls = CALLS.take();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].rflags & DIRECTION_FLAG, 0);
+    assert!(calls[0].is_stack_aligned);
+
+    let ignored = InterruptEntry::ignored::<39>();
+    assert_eq!(ignored.vector, 39);
+    // SAFETY: same as above.
+    unsafe { run_stub(39, ignored.stub as *const (), false, 0) };
+    assert!(EVENTS.take().is_empty());
+}
+
+#[test]
+fn test_set_interrupts() {
+    let mut idt = Idt::new::<Stop>(Ist::FAKE);
+    let previous = idt.0;
+    idt.set_interrupts::<FakeController, Tick>();
+
+    let changed: Vec<usize> = (0..256).filter(|&i| idt.0[i] != previous[i]).collect();
+    assert_eq!(changed, [39, 48, 255]);
+    for entry in [
+        InterruptEntry::new::<FakeTimer, Tick>(),
+        FakeController::INTERNAL_INTERRUPTS[0],
+        FakeController::INTERNAL_INTERRUPTS[1],
+    ] {
+        let addr = (entry.stub as *const ()).addr() as u64;
+        let expected = (addr, CODE_SELECTOR, 0, 0x8e);
+        assert_eq!(decode(idt.0[entry.vector as usize]), expected);
+    }
+}
+
+/// These checks run at compile time, so make sure that they find the mistakes.
+#[test]
+fn test_check_interrupts() {
+    fn error(timer: u8, internal: &'static [InterruptEntry]) -> String {
+        let error = catch_unwind(|| check_interrupts(timer, internal)).unwrap_err();
+        String::from(*error.downcast_ref::<&str>().unwrap())
+    }
+    const FIRST: InterruptEntry = InterruptEntry::ignored::<32>();
+    const SECOND: InterruptEntry = InterruptEntry::ignored::<33>();
+    const LAST: InterruptEntry = InterruptEntry::ignored::<255>();
+
+    check_interrupts(48, &[]);
+    check_interrupts(48, &[FIRST, SECOND, LAST]);
+    assert!(error(255, &[FIRST, SECOND, LAST]).contains("the timer"));
+    assert!(error(32, &[FIRST, SECOND, LAST]).contains("the timer"));
+    assert!(error(48, &[FIRST, SECOND, FIRST]).contains("two interrupts"));
+    assert!(error(48, &[FIRST, LAST, LAST]).contains("two interrupts"));
+}
+
+/// The state of the interrupts is global, so only one test can use it at the same time.
+static INTERRUPTS_STATE: Mutex<()> = Mutex::new(());
+
+fn are_interrupts_enabled() -> bool {
+    FAKE_INTERRUPT_FLAG.load(Ordering::Relaxed)
+}
+
+fn set_interrupts_enabled(enabled: bool) {
+    FAKE_INTERRUPT_FLAG.store(enabled, Ordering::Relaxed);
+}
+
+#[test]
+fn test_interrupts_disabled() {
+    let _state = INTERRUPTS_STATE.lock().unwrap();
+
+    for were_enabled in [true, false] {
+        set_interrupts_enabled(were_enabled);
+        let first = InterruptsDisabled::new();
+        assert!(!are_interrupts_enabled());
+        drop(first);
+        assert_eq!(are_interrupts_enabled(), were_enabled);
+
+        // They can be dropped in any order.
+        let first = InterruptsDisabled::new();
+        let second = InterruptsDisabled::new();
+        drop(first);
+        assert!(!are_interrupts_enabled());
+        let third = InterruptsDisabled::new();
+        drop(third);
+        assert!(!are_interrupts_enabled());
+        drop(second);
+        assert_eq!(are_interrupts_enabled(), were_enabled);
+    }
+
+    // Enabling them waits for the others.
+    set_interrupts_enabled(false);
+    let first = InterruptsDisabled::new();
+    InterruptsDisabled::new().enable();
+    assert!(!are_interrupts_enabled());
+    drop(first);
+    assert!(are_interrupts_enabled());
+    set_interrupts_enabled(false);
+    InterruptsDisabled::new().enable();
+    assert!(are_interrupts_enabled());
+}
+
+#[test]
+fn test_interrupt_mutex() {
+    let _state = INTERRUPTS_STATE.lock().unwrap();
+    set_interrupts_enabled(true);
+
+    let mutex = InterruptMutex::new(1);
+    let other = InterruptMutex::new(10);
+    {
+        let mut value = mutex.lock();
+        assert!(!are_interrupts_enabled());
+        *value += 1;
+
+        // The interrupts stay disabled if this fails.
+        assert!(mutex.try_lock().is_none());
+        assert!(!are_interrupts_enabled());
+
+        let mut other = other.lock();
+        *other += *value;
+        drop(value);
+        assert!(!are_interrupts_enabled());
+        assert_eq!(*other, 12);
+    }
+    assert!(are_interrupts_enabled());
+
+    let value = mutex.try_lock().unwrap();
+    assert!(!are_interrupts_enabled());
+    assert_eq!(*value, 2);
+    drop(value);
+    assert!(are_interrupts_enabled());
+
+    // The interrupts are never enabled again if the guard isn't dropped.
+    core::mem::forget(mutex.lock());
+    // SAFETY: the guard doesn't exist anymore.
+    unsafe { mutex.force_unlock() };
+    assert_eq!(*mutex.lock(), 2);
+    assert!(!are_interrupts_enabled());
+    // Drop the missing one, for the other tests.
+    drop(unsafe {
+        core::mem::transmute::<PhantomData<*const ()>, InterruptsDisabled>(PhantomData)
+    });
+    assert!(are_interrupts_enabled());
+}
+
+/// Gives normal memory instead of the registers of a device, or fails.
+struct FakeMemory(bool);
+
+impl MapRegisters for FakeMemory {
+    unsafe fn map_registers(&mut self, _phys_addr: usize) -> Option<Registers> {
+        #[repr(align(4096))]
+        struct Page(#[expect(unused)] [u8; Registers::SIZE]);
+        let page = Box::leak(Box::new(Page([0; Registers::SIZE])));
+        // SAFETY: the memory is never freed.
+        self.0
+            .then(|| unsafe { Registers::new(NonNull::from_mut(page).cast()) })
+    }
+}
+
+#[test]
+fn test_new_interrupts() {
+    let _state = INTERRUPTS_STATE.lock().unwrap();
+    let idt = || LoadedIdt::<FakeController>(PhantomData);
+
+    set_interrupts_enabled(false);
+    let result = Interrupts::new(idt(), &mut FakeMemory(false));
+    assert_eq!(result.err(), Some("not mapped"));
+    assert!(!are_interrupts_enabled());
+
+    let mut interrupts = Interrupts::new(idt(), &mut FakeMemory(true)).ok().unwrap();
+    assert!(are_interrupts_enabled());
+    let error = interrupts.timer.start(Duration::from_millis(3));
+    assert_eq!(error, Err(UnsupportedPeriod(Duration::from_millis(3))));
+
+    // The interrupts can't be enabled while something needs them to be disabled.
+    set_interrupts_enabled(false);
+    let disabled = InterruptsDisabled::new();
+    assert!(Interrupts::new(idt(), &mut FakeMemory(true)).is_ok());
+    assert!(!are_interrupts_enabled());
+    drop(disabled);
+    assert!(are_interrupts_enabled());
+}
+
+#[test]
+fn test_registers() {
+    #[repr(align(4096))]
+    struct Page([u32; 1024]);
+    let mut page = Page(core::array::from_fn(|i| i as u32));
+
+    // SAFETY: the page isn't used by anything else until the end of this block.
+    let registers = unsafe { Registers::new(NonNull::from_mut(&mut page).cast()) };
+    for (offset, value) in [(0, 0), (4, 1), (0x390, 0xe4), (0xffc, 0x3ff)] {
+        assert_eq!(registers.read(Register::new(offset)), value);
+    }
+    registers.write(Register::new(0xb0), 0x1234_5678);
+    registers.write(Register::new(0xffc), u32::MAX);
+
+    let changed: Vec<usize> = (0..1024).filter(|&i| page.0[i] != i as u32).collect();
+    assert_eq!(changed, [0xb0 / 4, 1023]);
+    assert_eq!((page.0[0xb0 / 4], page.0[1023]), (0x1234_5678, u32::MAX));
+
+    for offset in [1, 2, 0xfff, 0x1000, usize::MAX - 3] {
+        assert!(catch_unwind(|| Register::new(offset)).is_err());
     }
 }
