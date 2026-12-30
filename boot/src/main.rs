@@ -10,16 +10,17 @@ use core::{
 };
 
 use pelu_apic::Apic;
-use pelu_graphics::{VGA_STATE, clear_screen, kprintln};
+use pelu_graphics::{VGA_STATE, clear_screen, kprint, kprintln};
 use pelu_interrupts::{
     InterruptController, InterruptsDisabled, LoadedIdt, halt, wait_for_interrupt,
 };
 use pelu_multiboot::MultibootInfo;
 
-use crate::platform::KernelPlatform;
+use crate::{keyboard::Keyboard, platform::KernelPlatform};
 
 mod faults;
 mod interrupts;
+mod keyboard;
 mod memory;
 mod platform;
 mod stack;
@@ -60,14 +61,24 @@ fn main<C: InterruptController>(idt: LoadedIdt<C>, info: MultibootInfo<'static>)
     memory::heap_self_test();
     memory::paging_self_test();
 
-    let _interrupts = interrupts::init(idt, &mut KernelPlatform::new(info));
+    let mut interrupts = interrupts::init(idt, &mut KernelPlatform::new(info));
     interrupts::self_test();
+    let mut keyboard = Keyboard::new(&mut interrupts)
+        .inspect_err(|error| kprintln!("{error}"))
+        .ok();
 
     let name = String::from("peluditOs");
     let message = format!("Hello from the heap of {name}! 6 * 7 = {}", 6 * 7);
     kprintln!("{message}");
 
+    if keyboard.is_some() {
+        kprintln!("Type something:");
+    }
     loop {
+        while let Some(char) = keyboard.as_mut().and_then(Keyboard::read_char) {
+            kprint!("{char}");
+        }
+        // The next interrupt can be the one of the timer, if a key is pressed right before this.
         wait_for_interrupt();
     }
 }

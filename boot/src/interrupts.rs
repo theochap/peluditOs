@@ -15,6 +15,8 @@ use pelu_interrupts::{
     Timer, wait_for_interrupt,
 };
 
+use crate::keyboard;
+
 /// The time between two interrupts of the timer.
 const TICK: Duration = Duration::from_millis(10);
 
@@ -31,9 +33,13 @@ impl<T: Timer> InterruptHandler<T> for Handlers {
     }
 }
 
-/// There aren't any devices yet.
+/// Calls the driver of the device.
 impl LineHandler for Handlers {
-    fn handle(_line: Line) {}
+    fn handle(line: Line) {
+        if line == Line::KEYBOARD {
+            keyboard::receive();
+        }
+    }
 }
 
 /// Sets up the controller, enables the interrupts and starts the timer. The memory has to be initialized.
