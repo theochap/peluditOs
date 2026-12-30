@@ -28,6 +28,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "pelu-acpi"
+version = "0.1.0"
+
+[[package]]
 name = "pelu-alloc"
 version = "0.1.0"
 
@@ -35,6 +39,7 @@ version = "0.1.0"
 name = "pelu-apic"
 version = "0.1.0"
 dependencies = [
+ "pelu-acpi",
  "pelu-interrupts",
  "spin",
 ]
@@ -59,6 +64,7 @@ name = "pelu-long"
 version = "0.1.0"
 dependencies = [
  "cc",
+ "pelu-acpi",
  "pelu-alloc",
  "pelu-apic",
  "pelu-graphics",

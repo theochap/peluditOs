@@ -1,16 +1,12 @@
 //! The local APIC, which is inside of each CPU.
 
-use core::{fmt, time::Duration};
+use core::time::Duration;
 
-use pelu_interrupts::{
-    Interrupt, InterruptController, InterruptEntry, MapRegisters, Register, Registers, Timer,
-    UnsupportedPeriod,
-};
+use pelu_interrupts::{Interrupt, Register, Registers, Timer, UnsupportedPeriod};
 use spin::Once;
 
 use crate::{
-    cpu, crystal,
-    pic::{self, FALSE_INTERRUPTS},
+    crystal,
     pit::{self, Countdown},
 };
 
@@ -18,6 +14,8 @@ use crate::{
 pub(crate) mod register {
     use super::Register;
 
+    /// The number of the CPU, in the last 8 bits.
+    pub(crate) const ID: Register = Register::new(0x20);
     /// The interrupts with a lower priority than this one are ignored.
     pub(crate) const TASK_PRIORITY: Register = Register::new(0x80);
     pub(crate) const END_OF_INTERRUPT: Register = Register::new(0xb0);
@@ -40,95 +38,23 @@ pub(crate) const DIVIDE_BY_16: u32 = 0b0011;
 const DIVISOR: u64 = 16;
 
 /// Sent by the local APIC when an interrupt disappears before the CPU handles it. We don't have to answer.
-const SPURIOUS_VECTOR: u8 = 255;
+pub(crate) const SPURIOUS_VECTOR: u8 = 255;
 
 /// The registers of the local APIC. They are at the same address for all of the CPUs, but each one accesses its own.
 ///
 /// This is global because the handlers don't have any argument.
-static REGISTERS: Once<Registers> = Once::new();
+pub(crate) static REGISTERS: Once<Registers> = Once::new();
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ApicError {
-    /// The CPU doesn't have a local APIC, or the firmware turned it off.
-    NotFound,
-    /// The firmware turned on the x2APIC mode, which doesn't use the same registers.
-    X2ApicMode,
-    /// The kernel can't map the registers, which are at this physical address.
-    NotMapped(usize),
-    /// The registers are already in use, because the controller was already created.
-    AlreadyInUse,
-    /// We don't know the speed of the timer: the CPU doesn't report it, and the PIT doesn't work.
-    UnknownTimerSpeed,
-}
-
-impl fmt::Display for ApicError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::NotFound => write!(f, "this computer doesn't have a local APIC"),
-            Self::X2ApicMode => write!(f, "the x2APIC mode isn't supported"),
-            Self::NotMapped(phys_addr) => {
-                write!(f, "cannot map the registers of the APIC at {phys_addr:#x}")
-            }
-            Self::AlreadyInUse => write!(f, "the APIC is already in use"),
-            Self::UnknownTimerSpeed => write!(f, "cannot find the speed of the APIC timer"),
-        }
+/// Tells the local APIC that the current interrupt was handled. It also tells the I/O APIC, if it's needed.
+pub(crate) fn end_of_interrupt() {
+    if let Some(registers) = REGISTERS.get() {
+        registers.write(register::END_OF_INTERRUPT, 0);
     }
 }
 
-/// Returns the physical address of the registers, from the value of [`cpu::apic_base`].
-pub(crate) fn registers_addr(apic_base: u64) -> Result<usize, ApicError> {
-    const X2APIC_MODE: u64 = 1 << 10;
-    /// Bits 12 to 51.
-    const ADDR_MASK: u64 = 0x000f_ffff_ffff_f000;
-
-    if apic_base & X2APIC_MODE != 0 {
-        return Err(ApicError::X2ApicMode);
-    }
-    Ok((apic_base & ADDR_MASK) as usize)
-}
-
-/// The interrupt controller of the x86-64 computers.
-pub struct Apic {
-    // The I/O APIC will be here.
-    _private: (),
-}
-
-impl InterruptController for Apic {
-    type Timer = LocalTimer;
-    type Error = ApicError;
-
-    const INTERNAL_INTERRUPTS: &'static [InterruptEntry] = &[
-        InterruptEntry::ignored::<{ FALSE_INTERRUPTS[0] }>(),
-        InterruptEntry::ignored::<{ FALSE_INTERRUPTS[1] }>(),
-        InterruptEntry::ignored::<SPURIOUS_VECTOR>(),
-    ];
-
-    #[expect(unsafe_code)]
-    fn new(memory: &mut impl MapRegisters) -> Result<(Self, LocalTimer), ApicError> {
-        /// Cleared if the firmware turned off the local APIC.
-        const HAS_APIC: u32 = 1 << 9;
-
-        if cpu::cpuid(1).is_none_or(|features| features.edx & HAS_APIC == 0) {
-            return Err(ApicError::NotFound);
-        }
-        let phys_addr = registers_addr(cpu::apic_base())?;
-
-        let mut is_new = false;
-        let registers = REGISTERS.try_call_once(|| {
-            is_new = true;
-            // SAFETY: the CPU has a local APIC, and its registers are at this address. They are only used by this
-            // module, and the local APIC can't access the memory.
-            unsafe { memory.map_registers(phys_addr) }.ok_or(ApicError::NotMapped(phys_addr))
-        })?;
-        if !is_new {
-            return Err(ApicError::AlreadyInUse);
-        }
-
-        pic::disable();
-        enable(registers);
-        let timer = LocalTimer::new(registers).ok_or(ApicError::UnknownTimerSpeed)?;
-        Ok((Self { _private: () }, timer))
-    }
+/// Returns the number of the current CPU, which the I/O APIC uses to send its interrupts.
+pub(crate) fn cpu_number(registers: &Registers) -> u8 {
+    (registers.read(register::ID) >> 24) as u8
 }
 
 /// Turns on the local APIC, without its timer.
@@ -198,13 +124,11 @@ impl LocalTimer {
 }
 
 impl Interrupt for LocalTimer {
-    /// After the vectors of the PIC.
+    /// After the vectors of the lines.
     const VECTOR: u8 = 48;
 
     fn end() {
-        if let Some(registers) = REGISTERS.get() {
-            registers.write(register::END_OF_INTERRUPT, 0);
-        }
+        end_of_interrupt();
     }
 }
 

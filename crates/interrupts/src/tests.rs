@@ -14,9 +14,9 @@ use std::{
 
 use crate::{
     FaultFrame, Handler, Idt, Interrupt, InterruptController, InterruptEntry, InterruptHandler,
-    InterruptMutex, Interrupts, InterruptsDisabled, Ist, LoadedIdt, MapRegisters, Register,
-    Registers, Segments, Timer, UnsupportedPeriod,
-    controller::check_interrupts,
+    InterruptMutex, Interrupts, InterruptsDisabled, Ist, Line, LineHandler, LoadedIdt, Platform,
+    Register, Registers, Segments, Timer, UnavailableLine, UnsupportedPeriod,
+    controller::{check_interrupts, line_entries},
     cpu::{self, FAKE_INTERRUPT_FLAG},
     faults::*,
     idt::{Entry, FaultStub},
@@ -596,7 +596,7 @@ fn add_event(event: &str) {
 /// A controller that only stores what is called.
 struct FakeController;
 struct FakeTimer;
-struct Tick;
+struct FakeHandlers;
 
 impl InterruptController for FakeController {
     type Timer = FakeTimer;
@@ -606,12 +606,23 @@ impl InterruptController for FakeController {
         InterruptEntry::ignored::<39>(),
         InterruptEntry::ignored::<255>(),
     ];
+    const FIRST_LINE_VECTOR: u8 = 64;
 
-    fn new(memory: &mut impl MapRegisters) -> Result<(Self, Self::Timer), Self::Error> {
+    fn new(platform: &mut impl Platform) -> Result<(Self, Self::Timer), Self::Error> {
         assert!(!are_interrupts_enabled());
         // SAFETY: the tests don't use the registers.
-        unsafe { memory.map_registers(0x1000) }.ok_or("not mapped")?;
+        unsafe { platform.map_registers(0x1000) }.ok_or("not mapped")?;
         Ok((Self, FakeTimer))
+    }
+
+    fn enable(&mut self, line: Line) -> Result<(), UnavailableLine> {
+        Err(UnavailableLine(line))
+    }
+
+    fn disable(&mut self, _line: Line) {}
+
+    fn end(line: Line) {
+        add_event(&format!("end {}", line.number()));
     }
 }
 
@@ -629,7 +640,13 @@ impl Timer for FakeTimer {
     }
 }
 
-impl InterruptHandler<FakeTimer> for Tick {
+impl LineHandler for FakeHandlers {
+    fn handle(line: Line) {
+        add_event(&format!("line {}", line.number()));
+    }
+}
+
+impl InterruptHandler<FakeTimer> for FakeHandlers {
     fn handle() {
         add_event("tick");
         // Check the state of the CPU, and change the registers. The frame isn't used.
@@ -640,7 +657,7 @@ impl InterruptHandler<FakeTimer> for Tick {
 
 #[test]
 fn test_interrupt_stub() {
-    let timer = InterruptEntry::new::<FakeTimer, Tick>();
+    let timer = InterruptEntry::new::<FakeTimer, FakeHandlers>();
     assert_eq!(timer.vector, 48);
     // SAFETY: the interrupts don't have an error code.
     unsafe { run_stub(48, timer.stub as *const (), false, 0) };
@@ -656,21 +673,42 @@ fn test_interrupt_stub() {
     // SAFETY: same as above.
     unsafe { run_stub(39, ignored.stub as *const (), false, 0) };
     assert!(EVENTS.take().is_empty());
+
+    let lines = line_entries::<FakeController, FakeHandlers>();
+    assert_eq!(lines.len(), 16);
+    for (i, line) in lines.into_iter().enumerate() {
+        assert_eq!(line.vector, 64 + i as u8);
+        // SAFETY: same as above.
+        unsafe { run_stub(line.vector, line.stub as *const (), false, 0) };
+        assert_eq!(EVENTS.take(), [format!("line {i}"), format!("end {i}")]);
+    }
+}
+
+#[test]
+fn test_line() {
+    assert!(Line::all().eq((0..16).map(Line::new)));
+    assert_eq!(Line::KEYBOARD.number(), 1);
+    for number in [16, 255] {
+        assert!(catch_unwind(|| Line::new(number)).is_err());
+    }
 }
 
 #[test]
 fn test_set_interrupts() {
     let mut idt = Idt::new::<Stop>(Ist::FAKE);
     let previous = idt.0;
-    idt.set_interrupts::<FakeController, Tick>();
+    idt.set_interrupts::<FakeController, FakeHandlers>();
 
     let changed: Vec<usize> = (0..256).filter(|&i| idt.0[i] != previous[i]).collect();
-    assert_eq!(changed, [39, 48, 255]);
-    for entry in [
-        InterruptEntry::new::<FakeTimer, Tick>(),
-        FakeController::INTERNAL_INTERRUPTS[0],
-        FakeController::INTERNAL_INTERRUPTS[1],
-    ] {
+    let expected: Vec<usize> = [39, 48].into_iter().chain(64..80).chain([255]).collect();
+    assert_eq!(changed, expected);
+    let lines = line_entries::<FakeController, FakeHandlers>();
+    let timer = InterruptEntry::new::<FakeTimer, FakeHandlers>();
+    for entry in [timer]
+        .iter()
+        .chain(FakeController::INTERNAL_INTERRUPTS)
+        .chain(&lines)
+    {
         let addr = (entry.stub as *const ()).addr() as u64;
         let expected = (addr, CODE_SELECTOR, 0, 0x8e);
         assert_eq!(decode(idt.0[entry.vector as usize]), expected);
@@ -680,20 +718,95 @@ fn test_set_interrupts() {
 /// These checks run at compile time, so make sure that they find the mistakes.
 #[test]
 fn test_check_interrupts() {
-    fn error(timer: u8, internal: &'static [InterruptEntry]) -> String {
-        let error = catch_unwind(|| check_interrupts(timer, internal)).unwrap_err();
+    fn check(timer: u8, first_line: u8, internal: &'static [InterruptEntry]) {
+        check_interrupts(timer, None, first_line, internal);
+    }
+    fn error(timer: u8, first_line: u8, internal: &'static [InterruptEntry]) -> String {
+        let error = catch_unwind(|| check(timer, first_line, internal)).unwrap_err();
         String::from(*error.downcast_ref::<&str>().unwrap())
     }
     const FIRST: InterruptEntry = InterruptEntry::ignored::<32>();
     const SECOND: InterruptEntry = InterruptEntry::ignored::<33>();
     const LAST: InterruptEntry = InterruptEntry::ignored::<255>();
 
-    check_interrupts(48, &[]);
-    check_interrupts(48, &[FIRST, SECOND, LAST]);
-    assert!(error(255, &[FIRST, SECOND, LAST]).contains("the timer"));
-    assert!(error(32, &[FIRST, SECOND, LAST]).contains("the timer"));
-    assert!(error(48, &[FIRST, SECOND, FIRST]).contains("two interrupts"));
-    assert!(error(48, &[FIRST, LAST, LAST]).contains("two interrupts"));
+    check(48, 64, &[]);
+    check(48, 64, &[FIRST, SECOND, LAST]);
+    check(34, 239, &[FIRST, SECOND, LAST]);
+    assert!(error(255, 64, &[FIRST, SECOND, LAST]).contains("the timer"));
+    assert!(error(32, 64, &[FIRST, SECOND, LAST]).contains("the timer"));
+    assert!(error(48, 64, &[FIRST, SECOND, FIRST]).contains("two interrupts"));
+    assert!(error(48, 64, &[FIRST, LAST, LAST]).contains("two interrupts"));
+
+    // The 16 lines, starting from the vector 64
+    assert!(error(64, 64, &[]).contains("the timer has the same vector as a line"));
+    assert!(error(79, 64, &[]).contains("the timer has the same vector as a line"));
+    check(63, 64, &[]);
+    check(80, 64, &[]);
+    assert!(error(50, 33, &[FIRST, SECOND]).contains("a line has"));
+    assert!(error(48, 240, &[FIRST, LAST]).contains("a line has"));
+
+    // A timer that is connected to the line 3, or to the last one
+    check_interrupts(67, Some(Line::new(3)), 64, &[FIRST, SECOND, LAST]);
+    check_interrupts(79, Some(Line::new(15)), 64, &[FIRST, SECOND, LAST]);
+    for vector in [48, 63, 66, 68, 80, 255] {
+        let line = Some(Line::new(3));
+        let error = catch_unwind(|| check_interrupts(vector, line, 64, &[])).unwrap_err();
+        let message = error.downcast_ref::<&str>().unwrap();
+        assert!(message.contains("the vector of its line"));
+    }
+}
+
+/// A controller like the PIC, with a timer that is connected to the first line.
+struct OldController;
+struct OldTimer;
+
+impl InterruptController for OldController {
+    type Timer = OldTimer;
+    type Error = &'static str;
+
+    fn new(_platform: &mut impl Platform) -> Result<(Self, Self::Timer), Self::Error> {
+        Ok((Self, OldTimer))
+    }
+
+    fn enable(&mut self, _line: Line) -> Result<(), UnavailableLine> {
+        Ok(())
+    }
+
+    fn disable(&mut self, _line: Line) {}
+
+    fn end(_line: Line) {}
+}
+
+impl Interrupt for OldTimer {
+    const VECTOR: u8 = 32;
+
+    fn end() {}
+}
+
+impl Timer for OldTimer {
+    const LINE: Option<Line> = Some(Line::TIMER);
+
+    fn start(&mut self, _period: Duration) -> Result<(), UnsupportedPeriod> {
+        Ok(())
+    }
+}
+
+impl InterruptHandler<OldTimer> for FakeHandlers {
+    fn handle() {}
+}
+
+#[test]
+fn test_timer_on_a_line() {
+    let mut idt = Idt::new::<Stop>(Ist::FAKE);
+    idt.set_interrupts::<OldController, FakeHandlers>();
+
+    // The handler of the timer replaces the one of the line.
+    let timer = InterruptEntry::new::<OldTimer, FakeHandlers>();
+    let lines = line_entries::<OldController, FakeHandlers>();
+    for (i, entry) in [timer].iter().chain(&lines[1..]).enumerate() {
+        let addr = (entry.stub as *const ()).addr() as u64;
+        assert_eq!(decode(idt.0[32 + i]).0, addr);
+    }
 }
 
 /// The state of the interrupts is global, so only one test can use it at the same time.
@@ -786,9 +899,9 @@ fn test_interrupt_mutex() {
 }
 
 /// Gives normal memory instead of the registers of a device, or fails.
-struct FakeMemory(bool);
+struct FakePlatform(bool);
 
-impl MapRegisters for FakeMemory {
+impl Platform for FakePlatform {
     unsafe fn map_registers(&mut self, _phys_addr: usize) -> Option<Registers> {
         #[repr(align(4096))]
         struct Page(#[expect(unused)] [u8; Registers::SIZE]);
@@ -796,6 +909,10 @@ impl MapRegisters for FakeMemory {
         // SAFETY: the memory is never freed.
         self.0
             .then(|| unsafe { Registers::new(NonNull::from_mut(page).cast()) })
+    }
+
+    fn acpi_table(&mut self, _signature: &[u8; 4]) -> Option<&'static [u8]> {
+        None
     }
 }
 
@@ -805,11 +922,13 @@ fn test_new_interrupts() {
     let idt = || LoadedIdt::<FakeController>(PhantomData);
 
     set_interrupts_enabled(false);
-    let result = Interrupts::new(idt(), &mut FakeMemory(false));
+    let result = Interrupts::new(idt(), &mut FakePlatform(false));
     assert_eq!(result.err(), Some("not mapped"));
     assert!(!are_interrupts_enabled());
 
-    let mut interrupts = Interrupts::new(idt(), &mut FakeMemory(true)).ok().unwrap();
+    let mut interrupts = Interrupts::new(idt(), &mut FakePlatform(true))
+        .ok()
+        .unwrap();
     assert!(are_interrupts_enabled());
     let error = interrupts.timer.start(Duration::from_millis(3));
     assert_eq!(error, Err(UnsupportedPeriod(Duration::from_millis(3))));
@@ -817,7 +936,7 @@ fn test_new_interrupts() {
     // The interrupts can't be enabled while something needs them to be disabled.
     set_interrupts_enabled(false);
     let disabled = InterruptsDisabled::new();
-    assert!(Interrupts::new(idt(), &mut FakeMemory(true)).is_ok());
+    assert!(Interrupts::new(idt(), &mut FakePlatform(true)).is_ok());
     assert!(!are_interrupts_enabled());
     drop(disabled);
     assert!(are_interrupts_enabled());

@@ -4,8 +4,8 @@ use core::marker::PhantomData;
 
 use crate::{
     controller::{
-        Interrupt, InterruptController, InterruptEntry, InterruptHandler, LoadedIdt,
-        check_interrupts,
+        Interrupt, InterruptController, InterruptEntry, InterruptHandler, LineHandler, LoadedIdt,
+        Timer, check_interrupts, line_entries,
     },
     cpu,
     faults::{DefaultHandler, Fault, FaultInfo},
@@ -165,25 +165,41 @@ impl Idt {
     }
 
     /// Sets the handlers of all the interrupts that the controller `C` can send.
-    pub(crate) fn set_interrupts<C: InterruptController, H: InterruptHandler<C::Timer>>(&mut self) {
-        const { check_interrupts(<C::Timer as Interrupt>::VECTOR, C::INTERNAL_INTERRUPTS) };
-        self.set_interrupt(InterruptEntry::new::<C::Timer, H>());
+    pub(crate) fn set_interrupts<
+        C: InterruptController,
+        H: InterruptHandler<C::Timer> + LineHandler,
+    >(
+        &mut self,
+    ) {
+        const {
+            check_interrupts(
+                <C::Timer as Interrupt>::VECTOR,
+                <C::Timer as Timer>::LINE,
+                C::FIRST_LINE_VECTOR,
+                C::INTERNAL_INTERRUPTS,
+            )
+        };
         for entry in C::INTERNAL_INTERRUPTS {
             self.set_interrupt(*entry);
         }
+        for entry in line_entries::<C, H>() {
+            self.set_interrupt(entry);
+        }
+        // The timer can be connected to a line, so this has to be after them.
+        self.set_interrupt(InterruptEntry::new::<C::Timer, H>());
     }
 
     /// Adds the handlers of the interrupts of the controller `C`, and starts using this table.
     ///
-    /// `H` handles the timer. Use the returned value to set up the controller, with
+    /// `H` handles the timer and the devices. Use the returned value to set up the controller, with
     /// [`Interrupts::new`](crate::Interrupts::new).
     ///
     /// Two interrupts can't have the same vector:
     /// ```compile_fail,E0080
     /// use core::{convert::Infallible, time::Duration};
     /// use pelu_interrupts::{
-    ///     Idt, Interrupt, InterruptController, InterruptEntry, InterruptHandler, MapRegisters, Timer,
-    ///     UnsupportedPeriod,
+    ///     Idt, Interrupt, InterruptController, InterruptEntry, InterruptHandler, Line, LineHandler, Platform,
+    ///     Timer, UnavailableLine, UnsupportedPeriod,
     /// };
     ///
     /// struct Clock;
@@ -203,23 +219,34 @@ impl Idt {
     ///     type Error = Infallible;
     ///     const INTERNAL_INTERRUPTS: &'static [InterruptEntry] = &[InterruptEntry::ignored::<48>()];
     ///
-    ///     fn new(_memory: &mut impl MapRegisters) -> Result<(Self, Clock), Infallible> {
+    ///     fn new(_platform: &mut impl Platform) -> Result<(Self, Clock), Infallible> {
     ///         Ok((Self, Clock))
     ///     }
+    ///     fn enable(&mut self, _line: Line) -> Result<(), UnavailableLine> {
+    ///         Ok(())
+    ///     }
+    ///     fn disable(&mut self, _line: Line) {}
+    ///     fn end(_line: Line) {}
     /// }
     ///
-    /// struct Tick;
-    /// impl InterruptHandler<Clock> for Tick {
+    /// struct Handlers;
+    /// impl InterruptHandler<Clock> for Handlers {
     ///     fn handle() {}
+    /// }
+    /// impl LineHandler for Handlers {
+    ///     fn handle(_line: Line) {}
     /// }
     ///
     /// fn load(idt: &'static mut Idt) {
-    ///     let _ = idt.load_with_interrupts::<Controller, Tick>();
+    ///     let _ = idt.load_with_interrupts::<Controller, Handlers>();
     /// }
     /// # // This is only checked for the functions that are used.
     /// # let _: fn(&'static mut Idt) = load;
     /// ```
-    pub fn load_with_interrupts<C: InterruptController, H: InterruptHandler<C::Timer>>(
+    pub fn load_with_interrupts<
+        C: InterruptController,
+        H: InterruptHandler<C::Timer> + LineHandler,
+    >(
         &'static mut self,
     ) -> LoadedIdt<C> {
         self.set_interrupts::<C, H>();

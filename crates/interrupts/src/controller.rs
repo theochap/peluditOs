@@ -5,7 +5,7 @@
 
 use core::{fmt, marker::PhantomData, time::Duration};
 
-use crate::{cpu, lock::InterruptsDisabled, registers::MapRegisters};
+use crate::{cpu, lock::InterruptsDisabled, platform::Platform};
 
 /// The first vector that isn't reserved for the faults.
 pub const FIRST_VECTOR: u8 = 32;
@@ -32,6 +32,10 @@ pub trait InterruptHandler<I: Interrupt>: 'static {
 
 /// Interrupts the CPU regularly.
 pub trait Timer: Interrupt {
+    /// The line that the timer is connected to, or `None` if it doesn't use one. It has to use the vector of this line,
+    /// and it replaces its [`LineHandler`].
+    const LINE: Option<Line> = None;
+
     /// Starts the timer, or changes its period.
     fn start(&mut self, period: Duration) -> Result<(), UnsupportedPeriod>;
 }
@@ -46,6 +50,52 @@ impl fmt::Display for UnsupportedPeriod {
     }
 }
 
+/// One of the 16 lines of the original PC, to which the devices like the keyboard are still connected.
+///
+/// ```compile_fail,E0080
+/// const LINE: pelu_interrupts::Line = pelu_interrupts::Line::new(16);
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Line(u8);
+
+impl Line {
+    /// The number of lines.
+    pub const COUNT: u8 = 16;
+
+    pub const TIMER: Self = Self::new(0);
+    pub const KEYBOARD: Self = Self::new(1);
+
+    pub const fn new(number: u8) -> Self {
+        assert!(number < Self::COUNT, "there are only 16 lines");
+        Self(number)
+    }
+
+    pub const fn number(self) -> u8 {
+        self.0
+    }
+
+    pub fn all() -> impl Iterator<Item = Self> {
+        (0..Self::COUNT).map(Self)
+    }
+}
+
+/// The controller can't receive the interrupts of this line.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UnavailableLine(pub Line);
+
+impl fmt::Display for UnavailableLine {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "the interrupt line {} isn't available", self.0.number())
+    }
+}
+
+/// Handles the interrupts of the devices. This is usually implemented for an empty type.
+pub trait LineHandler: 'static {
+    /// Same as [`InterruptHandler::handle`]. This is called for all of the lines, so a line without a driver can't
+    /// cause a fault.
+    fn handle(line: Line);
+}
+
 /// Sends the interrupts of the devices to the CPU.
 pub trait InterruptController: Sized + 'static {
     /// The timer that the kernel should use with this controller.
@@ -55,10 +105,22 @@ pub trait InterruptController: Sized + 'static {
     /// The interrupts that the controller handles itself, such as the ones that it sends by mistake.
     const INTERNAL_INTERRUPTS: &'static [InterruptEntry] = &[];
 
+    /// The vector of the first line. The next ones have the next vectors.
+    const FIRST_LINE_VECTOR: u8 = FIRST_VECTOR;
+
     /// Sets up the controller. The interrupts are disabled during this function, and enabled after it.
     ///
-    /// Nothing should send interrupts yet, except the [`Self::INTERNAL_INTERRUPTS`].
-    fn new(memory: &mut impl MapRegisters) -> Result<(Self, Self::Timer), Self::Error>;
+    /// All of the lines have to be disabled, and the timer can't be started yet.
+    fn new(platform: &mut impl Platform) -> Result<(Self, Self::Timer), Self::Error>;
+
+    /// Starts to send the interrupts of a line.
+    fn enable(&mut self, line: Line) -> Result<(), UnavailableLine>;
+
+    /// Stops sending the interrupts of a line.
+    fn disable(&mut self, line: Line);
+
+    /// Same as [`Interrupt::end`], for the interrupt of a line.
+    fn end(line: Line);
 }
 
 /// An interrupt and its handler, to put in the IDT.
@@ -118,6 +180,39 @@ impl<const VECTOR: u8> InterruptHandler<Self> for Ignored<VECTOR> {
     fn handle() {}
 }
 
+/// The interrupt of the line `LINE`, sent by the controller `C`.
+struct LineInterrupt<C, const LINE: u8>(PhantomData<C>);
+
+impl<C: InterruptController, const LINE: u8> Interrupt for LineInterrupt<C, LINE> {
+    const VECTOR: u8 = C::FIRST_LINE_VECTOR + LINE;
+
+    fn end() {
+        C::end(const { Line::new(LINE) });
+    }
+}
+
+/// Calls the [`LineHandler`] `H`.
+struct HandleLine<H>(PhantomData<H>);
+
+impl<C: InterruptController, H: LineHandler, const LINE: u8>
+    InterruptHandler<LineInterrupt<C, LINE>> for HandleLine<H>
+{
+    fn handle() {
+        H::handle(const { Line::new(LINE) });
+    }
+}
+
+/// Creates the entries of all the lines.
+pub(crate) const fn line_entries<C: InterruptController, H: LineHandler>()
+-> [InterruptEntry; Line::COUNT as usize] {
+    macro_rules! entries {
+        ($($line:literal)*) => {
+            [$(InterruptEntry::new::<LineInterrupt<C, $line>, HandleLine<H>>()),*]
+        };
+    }
+    entries!(0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15)
+}
+
 /// The code to run for the interrupt `I`.
 struct InterruptStub<I, H>(PhantomData<(I, H)>);
 
@@ -131,12 +226,36 @@ impl<I: Interrupt, H: InterruptHandler<I>> cpu::Stub for InterruptStub<I, H> {
 }
 
 /// Checks that the interrupts have different vectors. This is called at compile time.
-pub(crate) const fn check_interrupts(timer: u8, internal: &[InterruptEntry]) {
+pub(crate) const fn check_interrupts(
+    timer: u8,
+    timer_line: Option<Line>,
+    first_line: u8,
+    internal: &[InterruptEntry],
+) {
+    /// Whether this is the vector of a line.
+    const fn is_line(vector: u8, first_line: u8) -> bool {
+        vector >= first_line && vector - first_line < Line::COUNT
+    }
+
+    match timer_line {
+        Some(line) => assert!(
+            is_line(timer, first_line) && timer - first_line == line.number(),
+            "the timer doesn't have the vector of its line"
+        ),
+        None => assert!(
+            !is_line(timer, first_line),
+            "the timer has the same vector as a line"
+        ),
+    }
     let mut i = 0;
     while i < internal.len() {
         assert!(
             internal[i].vector != timer,
             "the timer has the same vector as another interrupt"
+        );
+        assert!(
+            !is_line(internal[i].vector, first_line),
+            "a line has the same vector as another interrupt"
         );
         let mut j = 0;
         while j < i {
@@ -174,28 +293,28 @@ impl<C: InterruptController> Interrupts<C> {
     ///
     /// The IDT has to contain the handlers for this controller:
     /// ```compile_fail,E0308
-    /// use pelu_interrupts::{InterruptController, Interrupts, LoadedIdt, MapRegisters};
+    /// use pelu_interrupts::{InterruptController, Interrupts, LoadedIdt, Platform};
     ///
     /// fn wrong_controller<A: InterruptController, B: InterruptController>(
     ///     idt: LoadedIdt<A>,
-    ///     memory: &mut impl MapRegisters,
+    ///     platform: &mut impl Platform,
     /// ) -> Result<Interrupts<B>, B::Error> {
-    ///     Interrupts::<B>::new(idt, memory)
+    ///     Interrupts::<B>::new(idt, platform)
     /// }
     /// ```
     ///
     /// And this can only be done once:
     /// ```compile_fail,E0382
-    /// use pelu_interrupts::{InterruptController, Interrupts, LoadedIdt, MapRegisters};
+    /// use pelu_interrupts::{InterruptController, Interrupts, LoadedIdt, Platform};
     ///
-    /// fn twice<C: InterruptController>(idt: LoadedIdt<C>, memory: &mut impl MapRegisters) {
-    ///     let _ = Interrupts::new(idt, memory);
-    ///     let _ = Interrupts::new(idt, memory);
+    /// fn twice<C: InterruptController>(idt: LoadedIdt<C>, platform: &mut impl Platform) {
+    ///     let _ = Interrupts::new(idt, platform);
+    ///     let _ = Interrupts::new(idt, platform);
     /// }
     /// ```
-    pub fn new(_idt: LoadedIdt<C>, memory: &mut impl MapRegisters) -> Result<Self, C::Error> {
+    pub fn new(_idt: LoadedIdt<C>, platform: &mut impl Platform) -> Result<Self, C::Error> {
         let disabled = InterruptsDisabled::new();
-        let (controller, timer) = C::new(memory)?;
+        let (controller, timer) = C::new(platform)?;
         disabled.enable();
         Ok(Self { controller, timer })
     }

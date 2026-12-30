@@ -14,7 +14,7 @@ use pelu_interrupts::{
 };
 use spin::{Mutex, MutexGuard};
 
-use crate::{interrupts::Tick, memory::KERNEL_STACK_GUARD, stop};
+use crate::{interrupts::Handlers, memory::KERNEL_STACK_GUARD, stop};
 
 /// The size of the stack used for the double faults, which only print a message.
 const BACKUP_STACK_SIZE: usize = 16 << 10;
@@ -81,7 +81,7 @@ pub fn init<C: InterruptController>() -> LoadedIdt<C> {
     let idt = take(&IDT).insert(Idt::new::<Report>(backup_stack));
     idt.set::<Breakpoint, Continue>();
     idt.set::<DoubleFault, ReportDoubleFault>();
-    idt.load_with_interrupts::<C, Tick>()
+    idt.load_with_interrupts::<C, Handlers>()
 }
 
 /// Checks that we can continue after a fault.

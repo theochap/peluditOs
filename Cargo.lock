@@ -30,6 +30,7 @@ version = "0.1.0"
 name = "pelu-apic"
 version = "0.1.0"
 dependencies = [
+ "pelu-acpi",
  "pelu-interrupts",
  "spin",
 ]

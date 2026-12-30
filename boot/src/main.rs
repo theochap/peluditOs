@@ -14,10 +14,14 @@ use pelu_graphics::{VGA_STATE, clear_screen, kprintln};
 use pelu_interrupts::{
     InterruptController, InterruptsDisabled, LoadedIdt, halt, wait_for_interrupt,
 };
+use pelu_multiboot::MultibootInfo;
+
+use crate::platform::KernelPlatform;
 
 mod faults;
 mod interrupts;
 mod memory;
+mod platform;
 mod stack;
 
 /// The entrypoint of the kernel, called by `boot/long-mode-entry.s`.
@@ -44,19 +48,19 @@ unsafe fn boot<C: InterruptController>(multiboot_info: usize) -> ! {
     faults::self_test();
 
     // SAFETY: guaranteed by the caller.
-    unsafe { memory::init(multiboot_info) };
+    let info = unsafe { memory::init(multiboot_info) };
 
-    stack::run(|| main(idt))
+    stack::run(|| main(idt, info))
 }
 
 /// The rest of the kernel, which doesn't use the stack of the boot code.
-fn main<C: InterruptController>(idt: LoadedIdt<C>) -> ! {
+fn main<C: InterruptController>(idt: LoadedIdt<C>, info: MultibootInfo<'static>) -> ! {
     memory::self_test();
     kprintln!("Physical memory allocator ready!");
     memory::heap_self_test();
     memory::paging_self_test();
 
-    let _interrupts = interrupts::init(idt);
+    let _interrupts = interrupts::init(idt, &mut KernelPlatform::new(info));
     interrupts::self_test();
 
     let name = String::from("peluditOs");

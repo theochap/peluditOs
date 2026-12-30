@@ -5,8 +5,8 @@ use crate::{
     port::Port::{FirstPicCommand, FirstPicData, SecondPicCommand, SecondPicData},
 };
 
-/// The first vectors of the two parts of the PIC, which have 8 interrupts each.
-const FIRST_VECTORS: [u8; 2] = [32, 40];
+/// The first vectors of the two parts of the PIC, which have 8 interrupts each. Nothing else uses these vectors.
+const FIRST_VECTORS: [u8; 2] = [224, 232];
 
 /// The vectors of the last interrupt of each part. They can still be sent by mistake when the PIC is turned off.
 pub(crate) const FALSE_INTERRUPTS: [u8; 2] = [FIRST_VECTORS[0] + 7, FIRST_VECTORS[1] + 7];

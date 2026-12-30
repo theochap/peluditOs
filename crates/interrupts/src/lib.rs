@@ -43,21 +43,34 @@
 //!
 //! ```no_run
 //! use core::time::Duration;
-//! use pelu_interrupts::{Idt, InterruptController, InterruptHandler, Interrupts, MapRegisters, Timer};
+//! use pelu_interrupts::{
+//!     Idt, InterruptController, InterruptHandler, Interrupts, Line, LineHandler, Platform, Timer,
+//! };
+//!
+//! struct Handlers;
 //!
 //! /// Runs for each tick of the timer.
-//! struct Tick;
-//! impl<T: Timer> InterruptHandler<T> for Tick {
+//! impl<T: Timer> InterruptHandler<T> for Handlers {
 //!     fn handle() {}
+//! }
+//!
+//! /// Runs for each interrupt of a device.
+//! impl LineHandler for Handlers {
+//!     fn handle(line: Line) {
+//!         if line == Line::KEYBOARD {
+//!             // Read the key
+//!         }
+//!     }
 //! }
 //!
 //! fn init<C: InterruptController>(
 //!     idt: &'static mut Idt,
-//!     memory: &mut impl MapRegisters,
+//!     platform: &mut impl Platform,
 //! ) -> Result<Interrupts<C>, C::Error> {
-//!     let idt = idt.load_with_interrupts::<C, Tick>();
-//!     let mut interrupts = Interrupts::new(idt, memory)?;
+//!     let idt = idt.load_with_interrupts::<C, Handlers>();
+//!     let mut interrupts = Interrupts::new(idt, platform)?;
 //!     interrupts.timer.start(Duration::from_millis(10)).expect("unsupported period");
+//!     interrupts.controller.enable(Line::KEYBOARD).expect("no keyboard");
 //!     Ok(interrupts)
 //! }
 //! ```
@@ -76,6 +89,8 @@ mod frame;
 mod idt;
 mod lock;
 #[expect(unsafe_code)]
+mod platform;
+#[expect(unsafe_code)]
 mod registers;
 mod segments;
 
@@ -85,11 +100,12 @@ mod tests;
 
 pub use controller::{
     FIRST_VECTOR, Interrupt, InterruptController, InterruptEntry, InterruptHandler, Interrupts,
-    LoadedIdt, Timer, UnsupportedPeriod,
+    Line, LineHandler, LoadedIdt, Timer, UnavailableLine, UnsupportedPeriod,
 };
 pub use cpu::{breakpoint, halt, wait_for_interrupt};
 pub use frame::FaultFrame;
 pub use idt::{Handler, Idt};
 pub use lock::{InterruptMutex, InterruptMutexGuard, InterruptsDisabled};
-pub use registers::{MapRegisters, Register, Registers};
+pub use platform::Platform;
+pub use registers::{Register, Registers};
 pub use segments::{BackupStack, CurrentStack, Ist, Segments, StackFor};
