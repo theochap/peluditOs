@@ -1,0 +1,10 @@
+[package]
+name = "pelu-apic"
+version = "0.1.0"
+edition = "2024"
+# Same as `pelu-interrupts`
+rust-version = "1.100"
+
+[dependencies]
+pelu-interrupts.workspace = true
+spin.workspace = true

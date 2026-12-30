@@ -23,6 +23,14 @@ name = "pelu-alloc"
 version = "0.1.0"
 
 [[package]]
+name = "pelu-apic"
+version = "0.1.0"
+dependencies = [
+ "pelu-interrupts",
+ "spin",
+]
+
+[[package]]
 name = "pelu-graphics"
 version = "0.1.0"
 dependencies = [
