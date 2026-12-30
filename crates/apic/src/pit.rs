@@ -13,6 +13,9 @@ pub(crate) const FREQUENCY: u32 = 1_193_182;
 /// 55ms, so it doesn't work if it's still not done.
 pub(crate) const MAX_CYCLES: u64 = 1 << 30;
 
+/// The minimum number of CPU cycles for each count of the PIT, for a CPU at 0.5GHz.
+pub(crate) const MIN_CYCLES_PER_COUNT: u64 = 500_000_000 / FREQUENCY as u64;
+
 /// Set in [`Port::Speaker`] to let the second channel count.
 const GATE: u8 = 1 << 0;
 /// Set in [`Port::Speaker`] to send the second channel to the speaker.
@@ -41,7 +44,7 @@ impl Countdown {
     }
 
     /// Starts the countdown and waits until the end. Returns `None` if the PIT doesn't work: some recent computers turn
-    /// it off.
+    /// it off, or don't have one.
     pub(crate) fn run(self) -> Option<()> {
         // It starts after writing the second byte.
         write_port(Port::PitChannel2, (self.count >> 8) as u8);
@@ -52,6 +55,9 @@ impl Countdown {
                 return None;
             }
         }
-        Some(())
+
+        // All of the bits are set if there is no device on this port, so it looks like the countdown is already done.
+        let min_cycles = self.count as u64 * MIN_CYCLES_PER_COUNT;
+        (cycles().wrapping_sub(start) >= min_cycles).then_some(())
     }
 }

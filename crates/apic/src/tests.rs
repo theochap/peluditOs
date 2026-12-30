@@ -9,7 +9,7 @@ use crate::{
     Apic, ApicError, LocalTimer,
     cpu::{APIC_BASE, CYCLES_PER_COUNT, HAS_APIC, ON_PIT_DONE, WRITES, cycles},
     local::{DIVIDE_BY_16, ENABLED, MASKED, PERIODIC, enable, register, registers_addr},
-    pit::{Countdown, MAX_CYCLES},
+    pit::{Countdown, MAX_CYCLES, MIN_CYCLES_PER_COUNT},
     port::Port,
 };
 
@@ -237,6 +237,22 @@ fn test_countdown() {
         expected[3].1 = high;
         assert_eq!(WRITES.take(), expected);
     }
+}
+
+#[test]
+fn test_missing_pit() {
+    // The slowest CPU that we support.
+    CYCLES_PER_COUNT.set(Some(MIN_CYCLES_PER_COUNT));
+    assert_eq!(Countdown::new(10_000).run(), Some(()));
+
+    // The countdown can't be this fast.
+    for cycles_per_count in [MIN_CYCLES_PER_COUNT - 1, 1, 0] {
+        CYCLES_PER_COUNT.set(Some(cycles_per_count));
+        assert_eq!(Countdown::new(10_000).run(), None);
+    }
+
+    // The timer doesn't use this measure.
+    assert!(new_timer([1]).0.is_none());
 }
 
 #[test]
