@@ -73,11 +73,13 @@ cargo clippy --tests
    - Enables PAE and long mode via control registers
 4. **Higher Half** (`boot/boot/long-mode-entry.s`): Jumps to `KERNEL_VMA` (`0xffffffff80000000`), where the first GiB of physical memory is mapped, and removes the identity mapping
 5. **Kernel Entry** (`boot/src/main.rs:kmain`): Rust kernel main function
-6. **Fault Handlers** (`boot/src/faults.rs`): Loads the tables of `crates/interrupts`. This is done first, because a fault resets the computer without them
+   - `kmain` calls `boot::<Apic>`. This generic is the only place that chooses the interrupt controller
+6. **Fault Handlers** (`boot/src/faults.rs`): Loads the tables of `crates/interrupts`. This is done first, because a fault resets the computer without them. The IDT can't be changed afterwards, so it already contains the handlers of the interrupts
 7. **Memory** (`boot/src/memory.rs`): Maps the physical memory in the direct map, and gives the multiboot2 memory map (parsed by `crates/multiboot`) to the buddy allocator
    - The kernel is loaded at 2MB, and followed by a copy of the multiboot2 information and the first page tables. The buddy allocator reserves as many 2MB zones as needed for them, which are all that stays mapped at `KERNEL_VMA`. They have to fit in the first GiB
    - The only memory allocated before the buddy allocator is ready is for these page tables, by `BootstrapFrames`. The state of the zones is at the end of the biggest region
 8. **Kernel Stack** (`boot/src/stack.rs`): Continues with `main`, on a stack followed by a page that is never mapped. An overflow causes a double fault, which is handled on the backup stack
+9. **Interrupts** (`boot/src/interrupts.rs`): `Interrupts::new` sets up the controller and enables the interrupts, then the timer is started
 
 ### Memory Management Architecture
 
@@ -108,15 +110,25 @@ The kernel uses the types of the `alloc` crate (`Box`, `Vec`, `BTreeMap`...), no
 - **Faults** (`faults.rs`): Each fault is a type that implements `Fault`. The `faults!` table is the only place that describes them: vector, what the handler receives, if it can return, and which stack it uses
 - **Handler** (`idt.rs`): Implemented for an empty type, and given to `Idt::set`. `Idt::new` needs a default handler for all of the faults
 - **Segments** (`segments.rs`): The GDT and the TSS. Loading them returns an `Ist`, the proof that the backup stack is ready
-- **cpu.rs**: The assembly code, and all of the unsafe code of the crate
+- **cpu.rs**: The assembly code, and most of the unsafe code of the crate
 - The handlers of the kernel are in `boot/src/faults.rs`. They can't wait for a lock, because the code that caused the fault may be holding it
+
+### Interrupts (`crates/interrupts`, `crates/apic`)
+
+- **InterruptController** (`interrupts/src/controller.rs`): Interface of the drivers that send the interrupts to the CPU. It's chosen at compile time, so there isn't any `dyn` or check at runtime. To support other hardware, implement it in another crate and change the type in `kmain`
+- **Interrupts** (`interrupts/src/controller.rs`): Contains the controller and its timer. `Interrupts::new` needs a `LoadedIdt`, the proof that the IDT has the handlers for this controller
+- **Interrupt** / **InterruptHandler** (`interrupts/src/controller.rs`): An interrupt has a vector, and knows how to tell the controller that it was handled. This is done after the handler, which doesn't have to do it
+- **InterruptMutex** (`interrupts/src/lock.rs`): Disables the interrupts while it's locked. Use it for everything that a handler can also access (the screen and the memory do): with another type of lock, the handler could wait forever
+- **Registers** (`interrupts/src/registers.rs`): Safe access to the registers of a device. The kernel maps them for the drivers, with `memory::DeviceMemory`
+- **Apic** (`apic/src/local.rs`): The local APIC and its timer. The speed of the timer is measured with the PIT (`pit.rs`), and the old controller is turned off (`pic.rs`). The I/O APIC isn't supported yet, so there is only the timer
+- The vectors 32 to 47 are for the devices, 48 is the timer, and 255 is for the interrupts that the APIC sends by mistake
 
 ### Testing Strategy
 The allocator crate uses conditional compilation for testing:
 - Production code: `#![cfg_attr(not(test), no_std)]` - compiles as no_std for kernel
 - Test code: When `cargo test` runs, std library is available for using Vec, HashMap, etc. to mock physical memory
 
-The mistakes that shouldn't compile are tested with `compile_fail` doc tests. The tests of the interrupts crate also run the assembly code of the handlers, in user mode.
+The mistakes that shouldn't compile are tested with `compile_fail` doc tests. The tests of the interrupts crate also run the assembly code of the handlers, in user mode. Most of the other instructions of the drivers aren't allowed in user mode, so the tests replace them (`apic/src/fake_cpu.rs`).
 
 ## Key Design Patterns
 
@@ -131,6 +143,6 @@ The mistakes that shouldn't compile are tested with `compile_fail` doc tests. Th
 - Bootloader: Limine with multiboot2 protocol
 - Image format: ISO with both BIOS and UEFI support
 - Virtual memory, with 4-level paging. The size of the first two ranges is `MAX_PHYSICAL_MEMORY` (in `boot/src/memory.rs`), these are the addresses for 256GB:
-  - `0xffffff0000000000` (`DIRECT_MAP`): the usable physical memory, up to `MAX_PHYSICAL_MEMORY`. Use `memory::phys_to_virt` to access a physical address
+  - `0xffffff0000000000` (`DIRECT_MAP`): the usable physical memory, up to `MAX_PHYSICAL_MEMORY`, and the registers of the devices (without cache). Use `memory::phys_to_virt` to access a physical address
   - `0xffffff4000000000` (`VIRTUAL_MEMORY`): pages mapped with `memory::map`. The last 64KB are the stack of the kernel, after its guard page
   - `0xffffffff80000000` (`KERNEL_VMA`): the VGA buffer and the zones of the kernel
