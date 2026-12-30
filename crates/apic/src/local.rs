@@ -9,7 +9,7 @@ use pelu_interrupts::{
 use spin::Once;
 
 use crate::{
-    cpu,
+    cpu, crystal,
     pic::{self, FALSE_INTERRUPTS},
     pit::{self, Countdown},
 };
@@ -34,9 +34,10 @@ pub(crate) const ENABLED: u32 = 1 << 8;
 pub(crate) const MASKED: u32 = 1 << 16;
 /// Set in [`register::TIMER`] to start again after each interrupt.
 pub(crate) const PERIODIC: u32 = 1 << 17;
-/// The value of [`register::TIMER_DIVIDE`] to count 16 times slower. The count has 32 bits, so this is needed for the
-/// periods of several seconds.
+/// The value of [`register::TIMER_DIVIDE`] to count [`DIVISOR`] times slower than the clock.
 pub(crate) const DIVIDE_BY_16: u32 = 0b0011;
+/// The count has 32 bits, so this is needed for the periods of several seconds.
+const DIVISOR: u64 = 16;
 
 /// Sent by the local APIC when an interrupt disappears before the CPU handles it. We don't have to answer.
 const SPURIOUS_VECTOR: u8 = 255;
@@ -56,7 +57,7 @@ pub enum ApicError {
     NotMapped(usize),
     /// The registers are already in use, because the controller was already created.
     AlreadyInUse,
-    /// We don't know the speed of the timer, because the PIT doesn't work.
+    /// We don't know the speed of the timer: the CPU doesn't report it, and the PIT doesn't work.
     UnknownTimerSpeed,
 }
 
@@ -69,7 +70,7 @@ impl fmt::Display for ApicError {
                 write!(f, "cannot map the registers of the APIC at {phys_addr:#x}")
             }
             Self::AlreadyInUse => write!(f, "the APIC is already in use"),
-            Self::UnknownTimerSpeed => write!(f, "cannot measure the speed of the APIC timer"),
+            Self::UnknownTimerSpeed => write!(f, "cannot find the speed of the APIC timer"),
         }
     }
 }
@@ -104,7 +105,10 @@ impl InterruptController for Apic {
 
     #[expect(unsafe_code)]
     fn new(memory: &mut impl MapRegisters) -> Result<(Self, LocalTimer), ApicError> {
-        if !cpu::has_apic() {
+        /// Cleared if the firmware turned off the local APIC.
+        const HAS_APIC: u32 = 1 << 9;
+
+        if cpu::cpuid(1).is_none_or(|features| features.edx & HAS_APIC == 0) {
             return Err(ApicError::NotFound);
         }
         let phys_addr = registers_addr(cpu::apic_base())?;
@@ -148,12 +152,25 @@ pub struct LocalTimer {
 }
 
 impl LocalTimer {
-    /// Measures the speed of the timer, which depends on the computer. Returns `None` if this isn't possible.
+    /// Finds the speed of the timer, which depends on the computer. Returns `None` if this isn't possible.
     pub(crate) fn new(registers: &'static Registers) -> Option<Self> {
+        registers.write(register::TIMER_DIVIDE, DIVIDE_BY_16);
+
+        // The estimate is less precise than the PIT, but some computers don't have a PIT.
+        let frequency = crystal::reported_frequency()
+            .map(|frequency| frequency / DIVISOR)
+            .or_else(|| Self::measure_frequency(registers))
+            .or_else(|| Some(crystal::estimated_frequency()? / DIVISOR))?;
+        Some(Self {
+            registers,
+            frequency,
+        })
+    }
+
+    /// Compares the timer with the PIT. Returns `None` if one of them doesn't work.
+    fn measure_frequency(registers: &Registers) -> Option<u64> {
         /// About 10ms.
         const PIT_COUNT: u16 = (pit::FREQUENCY / 100) as u16;
-
-        registers.write(register::TIMER_DIVIDE, DIVIDE_BY_16);
 
         // Something can slow us down between the end of the countdown and reading the timer, for example if this is a
         // virtual machine. So do it several times, and keep the best one.
@@ -161,17 +178,15 @@ impl LocalTimer {
         for _ in 0..3 {
             let countdown = Countdown::new(PIT_COUNT);
             registers.write(register::TIMER_INITIAL_COUNT, u32::MAX);
-            countdown.run()?;
+            let result = countdown.run();
             let remaining = registers.read(register::TIMER_CURRENT_COUNT);
+            registers.write(register::TIMER_INITIAL_COUNT, 0);
+            result?;
             fewest = fewest.min(u32::MAX - remaining);
         }
-        registers.write(register::TIMER_INITIAL_COUNT, 0);
 
         let frequency = fewest as u64 * pit::FREQUENCY as u64 / PIT_COUNT as u64;
-        (frequency > 0).then_some(Self {
-            registers,
-            frequency,
-        })
+        (frequency > 0).then_some(frequency)
     }
 
     /// The number of times that the timer has to count for a period.

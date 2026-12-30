@@ -29,6 +29,7 @@ extern crate std;
 #[cfg_attr(not(test), expect(unsafe_code))]
 #[cfg_attr(test, path = "fake_cpu.rs")]
 mod cpu;
+mod crystal;
 mod local;
 mod pic;
 mod pit;

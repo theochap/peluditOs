@@ -7,7 +7,8 @@ use pelu_interrupts::{
 
 use crate::{
     Apic, ApicError, LocalTimer,
-    cpu::{APIC_BASE, CYCLES_PER_COUNT, HAS_APIC, ON_PIT_DONE, WRITES, cycles},
+    cpu::{APIC_BASE, CPUID, CYCLES_PER_COUNT, ON_PIT_DONE, WRITES, cycles},
+    crystal::{estimated_frequency, reported_frequency},
     local::{DIVIDE_BY_16, ENABLED, MASKED, PERIODIC, enable, register, registers_addr},
     pit::{Countdown, MAX_CYCLES, MIN_CYCLES_PER_COUNT},
     port::Port,
@@ -90,9 +91,11 @@ fn test_controller() {
         requests: vec![],
     };
 
-    HAS_APIC.set(false);
-    assert_eq!(Apic::new(&mut memory).err(), Some(ApicError::NotFound));
-    HAS_APIC.set(true);
+    for features in [vec![], vec![(1, [0, 0, 0, !(1 << 9)])]] {
+        CPUID.set(features);
+        assert_eq!(Apic::new(&mut memory).err(), Some(ApicError::NotFound));
+    }
+    CPUID.set(vec![(1, [0, 0, 0, 1 << 9])]);
     APIC_BASE.set(0xfee0_0d00);
     assert_eq!(Apic::new(&mut memory).err(), Some(ApicError::X2ApicMode));
     assert!(memory.requests.is_empty());
@@ -216,6 +219,95 @@ fn test_timer_not_working() {
     assert!(duration > MAX_CYCLES && duration < MAX_CYCLES + 10_000);
 }
 
+/// What an Intel CPU returns for `cpuid`, with these values for the leaves 0x15 and 0x16.
+fn intel(ratio: [u32; 4], speed: [u32; 4]) -> Vec<(u32, [u32; 4])> {
+    vec![
+        (0, [0x16, 0x756e_6547, 0x6c65_746e, 0x4965_6e69]),
+        (1, [0, 0, 0x7fff_ffff, 1 << 9]),
+        (0x15, ratio),
+        (0x16, speed),
+    ]
+}
+
+/// The values of a Core i7-7700: the clock is at 24MHz, but it isn't reported.
+fn core_i7_7700() -> Vec<(u32, [u32; 4])> {
+    intel([2, 300, 0, 0], [3600, 4200, 100, 0])
+}
+
+#[test]
+fn test_crystal() {
+    CPUID.set(core_i7_7700());
+    assert_eq!(reported_frequency(), None);
+    assert_eq!(estimated_frequency(), Some(24_000_000));
+
+    // The speed of the CPU is rounded, so this isn't exactly 24MHz.
+    CPUID.set(intel([2, 334, 0, 0], [4000, 4200, 100, 0]));
+    assert_eq!(estimated_frequency(), Some(23_952_095));
+
+    let recent = || intel([2, 188, 38_400_000, 0], [3600, 5000, 100, 0]);
+    CPUID.set(recent());
+    assert_eq!(reported_frequency(), Some(38_400_000));
+
+    // This is only valid for the Intel CPUs, outside of a virtual machine.
+    let mut other_vendor = recent();
+    other_vendor[0].1 = [0x16, 0x6874_7541, 0x444d_4163, 0x6974_6e65];
+    let mut virtual_machine = recent();
+    virtual_machine[1].1[2] |= 1 << 31;
+    // The values are missing.
+    let old = recent()[..2].to_vec();
+    let no_ratio = intel([0, 188, 38_400_000, 0], [3600, 5000, 100, 0]);
+    let half_ratio = intel([2, 0, 38_400_000, 0], [3600, 5000, 100, 0]);
+    for leaves in [
+        vec![],
+        other_vendor,
+        virtual_machine,
+        old,
+        no_ratio,
+        half_ratio,
+    ] {
+        CPUID.set(leaves);
+        assert_eq!((reported_frequency(), estimated_frequency()), (None, None));
+    }
+
+    let no_speed = [
+        recent()[..3].to_vec(),
+        intel([2, 188, 38_400_000, 0], [0; 4]),
+    ];
+    for leaves in no_speed {
+        CPUID.set(leaves);
+        assert_eq!(estimated_frequency(), None);
+        assert_eq!(reported_frequency(), Some(38_400_000));
+    }
+}
+
+#[test]
+fn test_timer_with_crystal() {
+    let second = Duration::from_secs(1);
+    let count = |timer: Option<LocalTimer>, registers: &Registers| {
+        timer.unwrap().start(second).unwrap();
+        registers.read(register::TIMER_INITIAL_COUNT)
+    };
+
+    // The PIT isn't used if the CPU reports the speed.
+    CPUID.set(intel([2, 188, 38_400_000, 0], [3600, 5000, 100, 0]));
+    let (timer, registers) = new_timer([]);
+    assert!(WRITES.take().is_empty());
+    assert_eq!(registers.read(register::TIMER_DIVIDE), DIVIDE_BY_16);
+    assert_eq!(count(timer, registers), 2_400_000);
+
+    // The PIT is more precise than the estimate.
+    CPUID.set(core_i7_7700());
+    let (timer, registers) = new_timer([14_998; 3]);
+    let measured = 14_998 * 1_193_182 / 11_931_u64;
+    assert_eq!(count(timer, registers) as u64, measured);
+
+    // The estimate is used if the PIT doesn't work.
+    CYCLES_PER_COUNT.set(None);
+    let (timer, registers) = new_timer([]);
+    assert_eq!(registers.read(register::TIMER_INITIAL_COUNT), 0);
+    assert_eq!(count(timer, registers), 1_500_000);
+}
+
 #[test]
 fn test_countdown() {
     for count in [1, 0xff, 0x100, 0x1234, u16::MAX] {
@@ -252,7 +344,14 @@ fn test_missing_pit() {
     }
 
     // The timer doesn't use this measure.
-    assert!(new_timer([1]).0.is_none());
+    let (timer, registers) = new_timer([1]);
+    assert!(timer.is_none());
+    assert_eq!(registers.read(register::TIMER_INITIAL_COUNT), 0);
+    CPUID.set(core_i7_7700());
+    let (timer, registers) = new_timer([1]);
+    assert_eq!(timer.unwrap().start(Duration::from_secs(1)), Ok(()));
+    let count = registers.read(register::TIMER_INITIAL_COUNT);
+    assert_eq!(count, 1_500_000);
 }
 
 #[test]

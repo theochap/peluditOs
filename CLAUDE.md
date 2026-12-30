@@ -120,7 +120,7 @@ The kernel uses the types of the `alloc` crate (`Box`, `Vec`, `BTreeMap`...), no
 - **Interrupt** / **InterruptHandler** (`interrupts/src/controller.rs`): An interrupt has a vector, and knows how to tell the controller that it was handled. This is done after the handler, which doesn't have to do it
 - **InterruptMutex** (`interrupts/src/lock.rs`): Disables the interrupts while it's locked. Use it for everything that a handler can also access (the screen and the memory do): with another type of lock, the handler could wait forever
 - **Registers** (`interrupts/src/registers.rs`): Safe access to the registers of a device. The kernel maps them for the drivers, with `memory::DeviceMemory`
-- **Apic** (`apic/src/local.rs`): The local APIC and its timer. The speed of the timer is measured with the PIT (`pit.rs`), and the old controller is turned off (`pic.rs`). The I/O APIC isn't supported yet, so there is only the timer
+- **Apic** (`apic/src/local.rs`): The local APIC and its timer. The speed of the timer is reported by some CPUs (`crystal.rs`), and measured with the PIT otherwise (`pit.rs`). The old controller is turned off (`pic.rs`). The I/O APIC isn't supported yet, so there is only the timer
 - The vectors 32 to 47 are for the devices, 48 is the timer, and 255 is for the interrupts that the APIC sends by mistake
 
 ### Testing Strategy

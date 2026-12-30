@@ -1,12 +1,18 @@
-//! Replaces `cpu.rs` in the tests. This stores what is written to the I/O ports, and simulates the PIT.
+//! Replaces `cpu.rs` in the tests. This simulates the information about the CPU and the PIT, and stores what is written
+//! to the I/O ports.
 
-use core::cell::{Cell, RefCell};
+use core::{
+    arch::x86_64::CpuidResult,
+    cell::{Cell, RefCell},
+};
 use std::{boxed::Box, thread_local, vec::Vec};
 
 use crate::port::Port;
 
 thread_local! {
-    pub(crate) static HAS_APIC: Cell<bool> = const { Cell::new(true) };
+    /// The leaves of `cpuid`, with `eax`, `ebx`, `ecx` and `edx`. The CPU only has a local APIC by default.
+    pub(crate) static CPUID: RefCell<Vec<(u32, [u32; 4])>> =
+        const { RefCell::new(Vec::new()) };
     pub(crate) static APIC_BASE: Cell<u64> = const { Cell::new(0xfee0_0900) };
     /// The number of cycles that the PIT needs for each count, or `None` if it doesn't work.
     pub(crate) static CYCLES_PER_COUNT: Cell<Option<u64>> = const { Cell::new(Some(1000)) };
@@ -21,12 +27,17 @@ thread_local! {
     static IS_REPORTED: Cell<bool> = const { Cell::new(false) };
 }
 
-pub(crate) fn has_apic() -> bool {
-    HAS_APIC.get()
+pub(crate) fn cpuid(leaf: u32) -> Option<CpuidResult> {
+    let [eax, ebx, ecx, edx] = CPUID.with_borrow(|leaves| {
+        let mut leaves = leaves.iter();
+        leaves
+            .find(|(number, _)| *number == leaf)
+            .map(|(_, registers)| *registers)
+    })?;
+    Some(CpuidResult { eax, ebx, ecx, edx })
 }
 
 pub(crate) fn apic_base() -> u64 {
-    assert!(has_apic());
     APIC_BASE.get()
 }
 
