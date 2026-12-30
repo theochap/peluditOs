@@ -44,16 +44,27 @@ impl<const SIZE: usize> VirtualMemCellExt for VirtualBasePage<SIZE> {
 pub struct PageFlags {
     pub writable: bool,
     pub executable: bool,
+    /// Whether the CPU can keep a copy of the memory in its caches. This has to be false for the registers of the devices:
+    /// every access has to reach them, in the same order as in the code.
+    pub cached: bool,
 }
 
 impl PageFlags {
     pub const READ_ONLY: Self = Self {
         writable: false,
         executable: false,
+        cached: true,
     };
     pub const READ_WRITE: Self = Self {
         writable: true,
         executable: false,
+        cached: true,
+    };
+    /// The registers of a device.
+    pub const REGISTERS: Self = Self {
+        writable: true,
+        executable: false,
+        cached: false,
     };
 }
 
@@ -63,6 +74,9 @@ pub struct VirtualMemCell<Inner: VirtualMemCellExt>(u64, PhantomData<Inner>);
 
 const PRESENT: u64 = 1 << 0;
 const WRITABLE: u64 = 1 << 1;
+/// Both of the bits that change how the page is cached (`PWT` and `PCD`). This selects the entry 3 of the page attribute
+/// table, which means "uncached" by default.
+const UNCACHED: u64 = 0b11 << 3;
 /// Set if a cell that can point to a table or to a large page points to a large page.
 const LARGE_PAGE: u64 = 1 << 7;
 const NO_EXECUTE: u64 = 1 << 63;
@@ -89,6 +103,9 @@ fn page_bits(phys_addr: usize, flags: PageFlags) -> u64 {
     }
     if !flags.executable {
         bits |= NO_EXECUTE;
+    }
+    if !flags.cached {
+        bits |= UNCACHED;
     }
     bits
 }
