@@ -122,6 +122,7 @@ impl Setup {
         let mut flags = PageFlags {
             writable: true,
             executable: true,
+            cached: true,
         };
 
         for shift in [39, 30, 21, 12] {
@@ -138,7 +139,12 @@ impl Setup {
             let is_large_page = shift == 21 && entry & 0x80 != 0;
             if shift == 12 || is_large_page {
                 // Nothing else can be set in the entry.
-                assert_eq!(entry & !(0x000f_ffff_ffff_f083 | 1 << 63), 0);
+                assert_eq!(entry & !(0x000f_ffff_ffff_f09b | 1 << 63), 0);
+                flags.cached = match entry >> 3 & 0b11 {
+                    0b00 => true,
+                    0b11 => false,
+                    _ => panic!("the other types of cache aren't used"),
+                };
                 return Some((addr | virt_addr & ((1 << shift) - 1), flags));
             }
             assert_eq!(entry & !0x000f_ffff_ffff_f003, 0);
@@ -158,6 +164,7 @@ fn test_map() {
     let executable = PageFlags {
         writable: false,
         executable: true,
+        cached: true,
     };
 
     let small = start + 5 * GB + 6 * MB + 7 * PAGE_SIZE;
@@ -171,18 +178,25 @@ fn test_map() {
     setup
         .map::<MemZone512>(large, 0x7f_4000_0000, executable)
         .unwrap();
+    setup
+        .map::<MemCell>(small + 2 * PAGE_SIZE, 0xfee0_0000, PageFlags::REGISTERS)
+        .unwrap();
     // The P4 table, and one table for each of the other levels.
     assert_eq!(setup.allocator.num_used(), 4);
-    assert_eq!(take_flushed(), [small, small + PAGE_SIZE, large]);
+    assert_eq!(
+        take_flushed(),
+        [small, small + PAGE_SIZE, large, small + 2 * PAGE_SIZE]
+    );
 
     for (virt_addr, expected) in [
         (small, Some((0x1234_5000, PageFlags::READ_WRITE))),
         (small + 0xfff, Some((0x1234_5fff, PageFlags::READ_WRITE))),
         (small + 0x1234, Some((0x4321_0234, PageFlags::READ_ONLY))),
+        (small + 0x2020, Some((0xfee0_0020, PageFlags::REGISTERS))),
         (large, Some((0x7f_4000_0000, executable))),
         (large + 0x12_3456, Some((0x7f_4012_3456, executable))),
         (small - 1, None),
-        (small + 2 * PAGE_SIZE, None),
+        (small + 3 * PAGE_SIZE, None),
         (large - 1, None),
         (large + 2 * MB, None),
         (start, None),
@@ -381,6 +395,7 @@ fn test_random_mappings() {
         let flags = PageFlags {
             writable: random(2) == 0,
             executable: random(2) == 0,
+            cached: random(2) == 0,
         };
         let has_small =
             |small: &HashMap<_, _>| (0..4).any(|i| small.contains_key(&(zone + i * PAGE_SIZE)));

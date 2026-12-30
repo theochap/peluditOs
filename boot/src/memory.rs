@@ -1,7 +1,8 @@
 //! Physical memory and heap of the kernel.
 //!
 //! The virtual memory of the kernel is split in three parts:
-//! - [`DIRECT_MAP`] contains all of the usable physical memory, see [`phys_to_virt`].
+//! - [`DIRECT_MAP`] contains all of the usable physical memory, see [`phys_to_virt`]. It also contains the registers of
+//!   the devices that we use, see [`DeviceMemory`].
 //! - [`VIRTUAL_MEMORY`] is used to map pages, see [`map`]. It's followed by the stack of the kernel.
 //! - [`KERNEL_VMA`] contains the kernel and the VGA buffer. `boot/paging.s` maps the first GiB of physical
 //!   memory there, and [`init`] only keeps what the kernel uses.
@@ -34,8 +35,8 @@ use pelu_alloc::{
     },
 };
 use pelu_graphics::kprintln;
+use pelu_interrupts::{InterruptMutex, MapRegisters, Registers};
 use pelu_multiboot::MultibootInfo;
-use spin::Mutex;
 
 const GIB: usize = 1 << 30;
 
@@ -74,8 +75,8 @@ const _: () = {
         "MAX_PHYSICAL_MEMORY has to be a power of two"
     );
     assert!(
-        MAX_PHYSICAL_MEMORY >= BOOT_MAPPED_MEMORY,
-        "MAX_PHYSICAL_MEMORY has to be at least 1GiB"
+        MAX_PHYSICAL_MEMORY >= 4 * GIB,
+        "MAX_PHYSICAL_MEMORY has to be at least 4GiB, to access the registers of the APIC"
     );
     assert!(
         MAX_PHYSICAL_MEMORY <= (MAPPINGS_END - KERNEL_HALF_START) / 2,
@@ -108,7 +109,8 @@ struct Memory {
     kernel_zones: Range<usize>,
 }
 
-static MEMORY: Mutex<Option<Memory>> = Mutex::new(None);
+/// The handlers of the interrupts can also allocate memory, so this has to be an [`InterruptMutex`].
+static MEMORY: InterruptMutex<Option<Memory>> = InterruptMutex::new(None);
 
 /// The allocator used by the `alloc` crate.
 struct KernelAllocator;
@@ -530,6 +532,36 @@ pub unsafe fn unmap<P: Page>(virt_addr: usize) -> Result<Frame<P>, MapError> {
     let mut memory = MEMORY.lock();
     let memory = memory.as_mut().expect("the memory isn't initialized");
     unsafe { memory.address_space.unmap(virt_addr) }
+}
+
+/// Maps the registers of the devices in [`DIRECT_MAP`], for the drivers.
+pub struct DeviceMemory;
+
+impl MapRegisters for DeviceMemory {
+    /// Returns `None` if this is in usable memory, because it's already in the direct map.
+    unsafe fn map_registers(&mut self, phys_addr: usize) -> Option<Registers> {
+        if phys_addr >= MAX_PHYSICAL_MEMORY {
+            return None;
+        }
+        let ptr = phys_to_virt(phys_addr);
+
+        let mut memory = MEMORY.lock();
+        let memory = memory.as_mut().expect("the memory isn't initialized");
+        // SAFETY: this virtual address is only for this physical address. Both are aligned to a page, or this returns an
+        // error.
+        unsafe {
+            memory.address_space.map_unowned::<MemCell>(
+                &mut memory.buddy_allocator,
+                ptr as usize,
+                phys_addr,
+                PageFlags::REGISTERS,
+            )
+        }
+        .ok()?;
+        // SAFETY: we just mapped this page without any cache, and we never unmap it. The caller guarantees that it
+        // contains registers which can't corrupt the memory.
+        NonNull::new(ptr).map(|ptr| unsafe { Registers::new(ptr) })
+    }
 }
 
 /// Translates a virtual address into a physical address.

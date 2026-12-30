@@ -1,19 +1,20 @@
 //! What the kernel does when there is a fault.
 //!
 //! All of the faults stop the kernel, except the breakpoints. The handlers can't wait for a lock, because the code that
-//! caused the fault may be holding it.
+//! caused the fault may be holding it. This includes [`InterruptMutex`](pelu_interrupts::InterruptMutex), because the
+//! faults can't be disabled.
 #![forbid(unsafe_code)]
 
 use core::fmt::Write;
 
 use pelu_graphics::{VGA_STATE, kprintln};
 use pelu_interrupts::{
-    BackupStack, FaultFrame, Handler, Idt, Segments, breakpoint,
+    BackupStack, FaultFrame, Handler, Idt, InterruptController, LoadedIdt, Segments, breakpoint,
     faults::{Breakpoint, DoubleFault, DoubleFaultInfo, Fault, FaultInfo, NoInfo},
 };
-use spin::{Mutex, MutexGuard, Once};
+use spin::{Mutex, MutexGuard};
 
-use crate::{memory::KERNEL_STACK_GUARD, stop};
+use crate::{interrupts::Tick, memory::KERNEL_STACK_GUARD, stop};
 
 /// The size of the stack used for the double faults, which only print a message.
 const BACKUP_STACK_SIZE: usize = 16 << 10;
@@ -56,10 +57,13 @@ impl Handler<Breakpoint> for Continue {
 }
 
 /// Sets up the handlers. This has to be called first, because a fault resets the computer without them.
-pub fn init() {
+///
+/// The IDT can't be changed after this, so it also contains the handlers of the interrupts. They are disabled until the
+/// returned value is used to set up the controller.
+pub fn init<C: InterruptController>() -> LoadedIdt<C> {
     static SEGMENTS: Mutex<Segments> = Mutex::new(Segments::new());
     static BACKUP_STACK: Mutex<BackupStack<BACKUP_STACK_SIZE>> = Mutex::new(BackupStack::new());
-    static IDT: Once<Idt> = Once::new();
+    static IDT: Mutex<Option<Idt>> = Mutex::new(None);
 
     /// The CPU uses the value until it's turned off, so the lock is never released.
     fn take<T>(value: &'static Mutex<T>) -> &'static mut T {
@@ -74,13 +78,10 @@ pub fn init() {
         .load(take(&BACKUP_STACK))
         .expect("the segments are already loaded");
 
-    IDT.call_once(|| {
-        let mut idt = Idt::new::<Report>(backup_stack);
-        idt.set::<Breakpoint, Continue>();
-        idt.set::<DoubleFault, ReportDoubleFault>();
-        idt
-    })
-    .load();
+    let idt = take(&IDT).insert(Idt::new::<Report>(backup_stack));
+    idt.set::<Breakpoint, Continue>();
+    idt.set::<DoubleFault, ReportDoubleFault>();
+    idt.load_with_interrupts::<C, Tick>()
 }
 
 /// Checks that we can continue after a fault.

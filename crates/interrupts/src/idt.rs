@@ -1,8 +1,14 @@
-//! The interrupt descriptor table, which contains the address of the code to run for each fault.
+//! The interrupt descriptor table, which contains the address of the code to run for each fault and interrupt.
+
+use core::marker::PhantomData;
 
 use crate::{
+    controller::{
+        Interrupt, InterruptController, InterruptEntry, InterruptHandler, LoadedIdt,
+        check_interrupts,
+    },
     cpu,
-    faults::{DefaultHandler, Fault},
+    faults::{DefaultHandler, Fault, FaultInfo},
     frame::FaultFrame,
     segments::{CODE_SELECTOR, Ist, StackFor},
 };
@@ -33,6 +39,19 @@ pub trait Handler<F: Fault> {
     ///
     /// This can interrupt any code, so waiting for a lock that the code is holding never ends.
     fn handle(frame: &FaultFrame, info: F::Info) -> F::Output;
+}
+
+/// The code to run for the fault `F`.
+pub(crate) struct FaultStub<F, H>(PhantomData<(F, H)>);
+
+impl<F: Fault, H: Handler<F>> cpu::Stub for FaultStub<F, H> {
+    const HAS_ERROR_CODE: bool = F::Info::HAS_ERROR_CODE;
+
+    extern "C" fn handle(frame: &FaultFrame) {
+        // Do this first, another page fault would overwrite the address of this one.
+        let info = F::Info::read(frame.error_code);
+        H::handle(frame, info);
+    }
 }
 
 /// The present bit, and the type of an interrupt gate: the other interrupts are disabled during the handler.
@@ -135,11 +154,80 @@ impl Idt {
     /// }
     /// ```
     pub fn set<F: Fault, H: Handler<F>>(&mut self) {
-        let addr = cpu::stub::<F, H> as *const ();
+        let addr = cpu::stub::<FaultStub<F, H>> as *const ();
         self.0[F::VECTOR as usize] = Entry::new(addr as u64, <F::Stack as StackFor<F>>::IST);
     }
 
-    /// Starts using this table.
+    /// Sets the handler of an interrupt.
+    pub(crate) fn set_interrupt(&mut self, entry: InterruptEntry) {
+        let addr = entry.stub as *const ();
+        self.0[entry.vector as usize] = Entry::new(addr as u64, 0);
+    }
+
+    /// Sets the handlers of all the interrupts that the controller `C` can send.
+    pub(crate) fn set_interrupts<C: InterruptController, H: InterruptHandler<C::Timer>>(&mut self) {
+        const { check_interrupts(<C::Timer as Interrupt>::VECTOR, C::INTERNAL_INTERRUPTS) };
+        self.set_interrupt(InterruptEntry::new::<C::Timer, H>());
+        for entry in C::INTERNAL_INTERRUPTS {
+            self.set_interrupt(*entry);
+        }
+    }
+
+    /// Adds the handlers of the interrupts of the controller `C`, and starts using this table.
+    ///
+    /// `H` handles the timer. Use the returned value to set up the controller, with
+    /// [`Interrupts::new`](crate::Interrupts::new).
+    ///
+    /// Two interrupts can't have the same vector:
+    /// ```compile_fail,E0080
+    /// use core::{convert::Infallible, time::Duration};
+    /// use pelu_interrupts::{
+    ///     Idt, Interrupt, InterruptController, InterruptEntry, InterruptHandler, MapRegisters, Timer,
+    ///     UnsupportedPeriod,
+    /// };
+    ///
+    /// struct Clock;
+    /// impl Interrupt for Clock {
+    ///     const VECTOR: u8 = 48;
+    ///     fn end() {}
+    /// }
+    /// impl Timer for Clock {
+    ///     fn start(&mut self, _period: Duration) -> Result<(), UnsupportedPeriod> {
+    ///         Ok(())
+    ///     }
+    /// }
+    ///
+    /// struct Controller;
+    /// impl InterruptController for Controller {
+    ///     type Timer = Clock;
+    ///     type Error = Infallible;
+    ///     const INTERNAL_INTERRUPTS: &'static [InterruptEntry] = &[InterruptEntry::ignored::<48>()];
+    ///
+    ///     fn new(_memory: &mut impl MapRegisters) -> Result<(Self, Clock), Infallible> {
+    ///         Ok((Self, Clock))
+    ///     }
+    /// }
+    ///
+    /// struct Tick;
+    /// impl InterruptHandler<Clock> for Tick {
+    ///     fn handle() {}
+    /// }
+    ///
+    /// fn load(idt: &'static mut Idt) {
+    ///     let _ = idt.load_with_interrupts::<Controller, Tick>();
+    /// }
+    /// # // This is only checked for the functions that are used.
+    /// # let _: fn(&'static mut Idt) = load;
+    /// ```
+    pub fn load_with_interrupts<C: InterruptController, H: InterruptHandler<C::Timer>>(
+        &'static mut self,
+    ) -> LoadedIdt<C> {
+        self.set_interrupts::<C, H>();
+        self.load();
+        LoadedIdt(PhantomData)
+    }
+
+    /// Starts using this table, without any interrupt.
     ///
     /// It can't be changed or freed afterwards:
     /// ```compile_fail,E0597

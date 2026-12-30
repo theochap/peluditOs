@@ -9,9 +9,14 @@ use core::{
     sync::atomic::{AtomicBool, Ordering},
 };
 
+use pelu_apic::Apic;
 use pelu_graphics::{VGA_STATE, clear_screen, kprintln};
+use pelu_interrupts::{
+    InterruptController, InterruptsDisabled, LoadedIdt, halt, wait_for_interrupt,
+};
 
 mod faults;
+mod interrupts;
 mod memory;
 mod stack;
 
@@ -20,8 +25,17 @@ mod stack;
 /// `multiboot_info` is the physical address of the multiboot2 information.
 #[unsafe(no_mangle)]
 pub extern "C" fn kmain(multiboot_info: usize) -> ! {
+    // SAFETY: the address comes from the bootloader, and we only call this once.
+    unsafe { boot::<Apic>(multiboot_info) }
+}
+
+/// Starts the kernel. The controller `C` sends the interrupts: use another one here to support other computers.
+///
+/// # Safety
+/// Same as [`memory::init`].
+unsafe fn boot<C: InterruptController>(multiboot_info: usize) -> ! {
     // The faults print a message, so the handlers can be set up before anything else.
-    faults::init();
+    let idt = faults::init::<C>();
 
     // Clear the screen...
     clear_screen();
@@ -29,24 +43,29 @@ pub extern "C" fn kmain(multiboot_info: usize) -> ! {
     kprintln!("Booted in long mode!");
     faults::self_test();
 
-    // SAFETY: the address comes from the bootloader, and we only call this once.
+    // SAFETY: guaranteed by the caller.
     unsafe { memory::init(multiboot_info) };
 
-    stack::run(main)
+    stack::run(|| main(idt))
 }
 
 /// The rest of the kernel, which doesn't use the stack of the boot code.
-extern "C" fn main() -> ! {
+fn main<C: InterruptController>(idt: LoadedIdt<C>) -> ! {
     memory::self_test();
     kprintln!("Physical memory allocator ready!");
     memory::heap_self_test();
     memory::paging_self_test();
 
+    let _interrupts = interrupts::init(idt);
+    interrupts::self_test();
+
     let name = String::from("peluditOs");
     let message = format!("Hello from the heap of {name}! 6 * 7 = {}", 6 * 7);
     kprintln!("{message}");
 
-    loop {}
+    loop {
+        wait_for_interrupt();
+    }
 }
 
 #[panic_handler]
@@ -58,6 +77,9 @@ fn panic(info: &core::panic::PanicInfo) -> ! {
 pub fn stop(message: fmt::Arguments) -> ! {
     static IS_STOPPING: AtomicBool = AtomicBool::new(false);
 
+    // Don't run any handler while printing the message.
+    let _disabled = InterruptsDisabled::new();
+
     // Don't try again if printing the message caused another error.
     if !IS_STOPPING.swap(true, Ordering::Relaxed) {
         // SAFETY: there is only one thread and it won't run anymore. The lock may be held if we stopped while printing.
@@ -65,5 +87,5 @@ pub fn stop(message: fmt::Arguments) -> ! {
         kprintln!("{message}");
     }
 
-    loop {}
+    halt()
 }
