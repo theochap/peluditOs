@@ -1,15 +1,19 @@
 use core::{ptr::NonNull, time::Duration};
 use std::{boxed::Box, format, vec, vec::Vec};
 
+use pelu_acpi::{IoApicInfo, Madt};
 use pelu_interrupts::{
-    Interrupt, InterruptController, MapRegisters, Register, Registers, Timer, UnsupportedPeriod,
+    Interrupt, InterruptController, Line, Platform, Register, Registers, Timer, UnavailableLine,
+    UnsupportedPeriod,
 };
 
 use crate::{
     Apic, ApicError, LocalTimer,
+    controller::registers_addr,
     cpu::{APIC_BASE, CPUID, CYCLES_PER_COUNT, ON_PIT_DONE, WRITES, cycles},
     crystal::{estimated_frequency, reported_frequency},
-    local::{DIVIDE_BY_16, ENABLED, MASKED, PERIODIC, enable, register, registers_addr},
+    io::{self, IoApic, IoRegisters},
+    local::{DIVIDE_BY_16, ENABLED, MASKED, PERIODIC, cpu_number, enable, register},
     pit::{Countdown, MAX_CYCLES, MIN_CYCLES_PER_COUNT},
     port::Port,
 };
@@ -51,12 +55,12 @@ fn set_elapsed(registers: &'static Registers, elapsed: impl IntoIterator<Item = 
 /// What is written to turn off the PIC.
 const PIC_WRITES: [(Port, u8); 10] = [
     (Port::FirstPicCommand, 0x11),
-    (Port::FirstPicData, 32),
+    (Port::FirstPicData, 224),
     (Port::FirstPicData, 0x04),
     (Port::FirstPicData, 0x01),
     (Port::FirstPicData, 0xff),
     (Port::SecondPicCommand, 0x11),
-    (Port::SecondPicData, 40),
+    (Port::SecondPicData, 232),
     (Port::SecondPicData, 0x02),
     (Port::SecondPicData, 0x01),
     (Port::SecondPicData, 0xff),
@@ -70,55 +74,83 @@ const PIT_WRITES: [(Port, u8); 4] = [
     (Port::PitChannel2, 0x2e),
 ];
 
-struct FakeMemory {
-    registers: Option<Registers>,
+/// The table that QEMU creates, with an I/O APIC at 0xfec00000. The line 0 is connected to the input 2.
+const MADT: &[u8] = include_bytes!("../../acpi/testdata/qemu-madt.bin");
+
+struct FakePlatform {
+    /// The registers to return, in the reverse order.
+    registers: Vec<Registers>,
     requests: Vec<usize>,
+    madt: Option<&'static [u8]>,
 }
 
-impl MapRegisters for FakeMemory {
+impl Platform for FakePlatform {
     #[expect(unsafe_code)]
     unsafe fn map_registers(&mut self, phys_addr: usize) -> Option<Registers> {
         self.requests.push(phys_addr);
-        self.registers.take()
+        self.registers.pop()
     }
+
+    fn acpi_table(&mut self, signature: &[u8; 4]) -> Option<&'static [u8]> {
+        assert_eq!(signature, b"APIC");
+        self.madt
+    }
+}
+
+/// Returns fake registers, and a reference to the same memory.
+fn shared_registers() -> (Registers, &'static Registers) {
+    let registers = fake_registers();
+    #[expect(unsafe_code)]
+    // SAFETY: the memory is never freed.
+    let copy = unsafe { core::ptr::read(&registers) };
+    (registers, Box::leak(Box::new(copy)))
 }
 
 /// There is only one test for this, because the registers are global.
 #[test]
 fn test_controller() {
-    let mut memory = FakeMemory {
-        registers: None,
+    let mut platform = FakePlatform {
+        registers: vec![],
         requests: vec![],
+        madt: Some(MADT),
     };
 
     for features in [vec![], vec![(1, [0, 0, 0, !(1 << 9)])]] {
         CPUID.set(features);
-        assert_eq!(Apic::new(&mut memory).err(), Some(ApicError::NotFound));
+        let error = Apic::new(&mut platform).err();
+        assert_eq!(error, Some(ApicError::NotFound));
     }
     CPUID.set(vec![(1, [0, 0, 0, 1 << 9])]);
     APIC_BASE.set(0xfee0_0d00);
-    assert_eq!(Apic::new(&mut memory).err(), Some(ApicError::X2ApicMode));
-    assert!(memory.requests.is_empty());
+    let error = Apic::new(&mut platform).err();
+    assert_eq!(error, Some(ApicError::X2ApicMode));
 
+    // There is no table, it's another table, or it doesn't contain an I/O APIC.
     APIC_BASE.set(0x12_3456_7900);
+    for madt in [None, Some(&MADT[1..]), Some(&MADT[..60])] {
+        platform.madt = madt;
+        let error = Apic::new(&mut platform).err();
+        assert_eq!(error, Some(ApicError::NoIoApic));
+    }
+    platform.madt = Some(MADT);
+    assert!(platform.requests.is_empty());
+
     let error = ApicError::NotMapped(0x12_3456_7000);
-    assert_eq!(Apic::new(&mut memory).err(), Some(error));
-    assert_eq!(memory.requests, [0x12_3456_7000]);
+    assert_eq!(Apic::new(&mut platform).err(), Some(error));
+    assert_eq!(platform.requests, [0x12_3456_7000]);
     // Nothing was changed until now.
     assert!(WRITES.take().is_empty());
     // This does nothing if there is no APIC.
     LocalTimer::end();
 
-    // `memory` takes the registers, but it's the same memory.
     APIC_BASE.set(0xfee0_0900);
-    let registers = fake_registers();
-    #[expect(unsafe_code)]
-    // SAFETY: the memory is never freed.
-    let copy: &'static Registers = Box::leak(Box::new(unsafe { core::ptr::read(&registers) }));
-    set_elapsed(copy, [625_000; 3]);
-    memory.registers = Some(registers);
-    assert!(Apic::new(&mut memory).is_ok());
-    assert_eq!(memory.requests, [0x12_3456_7000, 0xfee0_0000]);
+    platform.requests.clear();
+    let (registers, local) = shared_registers();
+    let (io_registers, io) = shared_registers();
+    set_elapsed(local, [625_000; 3]);
+    platform.registers = vec![io_registers, registers];
+    let (mut apic, _) = Apic::new(&mut platform).ok().unwrap();
+    assert_eq!(platform.requests, [0xfee0_0000, 0xfec0_0000]);
 
     let writes = WRITES.take();
     assert_eq!(writes[..10], PIC_WRITES);
@@ -131,14 +163,171 @@ fn test_controller() {
         (0x390, u32::MAX - 625_000),
         (0x3e0, 3),
     ];
-    assert_eq!(changed(copy), expected);
+    assert_eq!(changed(local), expected);
+    // Only the last write is visible.
+    assert_eq!(changed(io)[1], (0x10, 0x1_0000));
 
-    LocalTimer::end();
     expected.insert(1, (0xb0, 0));
-    assert_eq!(changed(copy), expected);
+    for end in [LocalTimer::end, || Apic::end(Line::KEYBOARD)] {
+        local.write(register::END_OF_INTERRUPT, JUNK);
+        end();
+        assert_eq!(changed(local), expected);
+    }
 
-    assert_eq!(Apic::new(&mut memory).err(), Some(ApicError::AlreadyInUse));
+    // The keyboard is connected to the input 1.
+    assert_eq!(apic.enable(Line::KEYBOARD), Ok(()));
+    assert_eq!(changed(io), [(0, 0x12), (0x10, 33)]);
+    apic.disable(Line::KEYBOARD);
+    assert_eq!(changed(io), [(0, 0x12), (0x10, 0x1_0000)]);
+    let unused = Line::new(2);
+    assert_eq!(apic.enable(unused), Err(UnavailableLine(unused)));
+
+    let error = Apic::new(&mut platform).err();
+    assert_eq!(error, Some(ApicError::AlreadyInUse));
     assert!(WRITES.take().is_empty());
+}
+
+/// The registers of an I/O APIC, and the ones that were written.
+struct FakeIoRegisters {
+    values: [u32; 0x40],
+    writes: Vec<(u32, u32)>,
+}
+
+impl IoRegisters for &mut FakeIoRegisters {
+    fn read(&mut self, number: u32) -> u32 {
+        self.values[number as usize]
+    }
+
+    fn write(&mut self, number: u32, value: u32) {
+        self.values[number as usize] = value;
+        self.writes.push((number, value));
+    }
+}
+
+/// Creates the registers of an I/O APIC with 24 inputs, like most of them.
+fn io_registers() -> FakeIoRegisters {
+    let mut values = [0; 0x40];
+    values[1] = 0x0017_0020;
+    FakeIoRegisters {
+        values,
+        writes: vec![],
+    }
+}
+
+#[test]
+fn test_io_apic() {
+    let mut registers = io_registers();
+    let madt = Madt::new(MADT).unwrap();
+    let info = io::find(&madt).unwrap();
+    let mut io_apic = IoApic::new(&mut registers, info, &madt);
+
+    // The timer, the keyboard, and lines that keep their value.
+    for (line, vector, cpu) in [(0, 32, 0), (1, 33, 0), (5, 37, 3), (11, 43, 255)] {
+        assert_eq!(io_apic.enable(Line::new(line), vector, cpu), Some(()));
+    }
+    io_apic.disable(Line::new(5));
+    // Nothing is connected to this line.
+    assert_eq!(io_apic.enable(Line::new(2), 34, 0), None);
+    io_apic.disable(Line::new(2));
+
+    // All of the inputs are disabled first.
+    let disabled: Vec<_> = (0..24).map(|input| (0x10 + 2 * input, 1 << 16)).collect();
+    assert_eq!(registers.writes[..24], disabled);
+    // The CPU is always written before enabling the input.
+    let expected = [
+        (0x15, 0),
+        (0x14, 32),
+        (0x13, 0),
+        (0x12, 33),
+        (0x1b, 3 << 24),
+        (0x1a, 0x8000 | 37),
+        (0x27, 255 << 24),
+        (0x26, 0x8000 | 43),
+        (0x1a, 1 << 16),
+    ];
+    assert_eq!(registers.writes[24..], expected);
+}
+
+/// Creates a table with these lines, and I/O APICs that start at these inputs.
+fn madt(lines: &[(u8, u8, u8)], io_apics: &[u8]) -> Madt<'static> {
+    let mut table = MADT[..44].to_vec();
+    for (i, first_input) in io_apics.iter().enumerate() {
+        table.extend([
+            1,
+            12,
+            0,
+            0,
+            0,
+            0x10 * i as u8,
+            0xc0,
+            0xfe,
+            *first_input,
+            0,
+            0,
+            0,
+        ]);
+    }
+    for (line, input, flags) in lines {
+        table.extend([2, 10, 0, *line, *input, 0, 0, 0, *flags, 0]);
+    }
+    Madt::new(table.leak()).unwrap()
+}
+
+#[test]
+fn test_io_apic_lines() {
+    let enable = |madt: Madt, first_input, line| {
+        let mut registers = io_registers();
+        let info = IoApicInfo {
+            phys_addr: 0,
+            first_input,
+        };
+        let result = IoApic::new(&mut registers, info, &madt).enable(Line::new(line), 40, 1);
+        assert_eq!(
+            registers.writes.len(),
+            if result.is_some() { 26 } else { 24 }
+        );
+        result.map(|()| registers.writes[25])
+    };
+
+    // Active at 0, and keeps its value.
+    let flags = |flags| enable(madt(&[(9, 9, flags)], &[0]), 0, 9);
+    assert_eq!(flags(0b0000), Some((0x22, 40)));
+    assert_eq!(flags(0b0011), Some((0x22, 40 | 1 << 13)));
+    assert_eq!(flags(0b1100), Some((0x22, 40 | 1 << 15)));
+    assert_eq!(flags(0b1111), Some((0x22, 40 | 1 << 13 | 1 << 15)));
+
+    // The last input, and the ones that are in another I/O APIC.
+    assert_eq!(enable(madt(&[(9, 23, 0)], &[0]), 0, 9), Some((0x3e, 40)));
+    assert_eq!(enable(madt(&[(9, 24, 0)], &[0]), 0, 9), None);
+    assert_eq!(enable(madt(&[], &[0]), 10, 9), None);
+    assert_eq!(enable(madt(&[], &[0]), 9, 9), Some((0x10, 40)));
+
+    // Two lines that were moved to the same input. The original line of this input can't be used.
+    let shared = || madt(&[(9, 7, 0), (10, 7, 0)], &[0]);
+    assert_eq!(enable(shared(), 0, 9), Some((0x1e, 40)));
+    assert_eq!(enable(shared(), 0, 10), Some((0x1e, 40)));
+    assert_eq!(enable(shared(), 0, 7), None);
+
+    // We use the I/O APIC with the first inputs.
+    let find = |io_apics: &[u8]| io::find(&madt(&[], io_apics)).map(|info| info.phys_addr);
+    assert_eq!(find(&[]), None);
+    assert_eq!(find(&[0, 24]), Some(0xfec0_0000));
+    assert_eq!(find(&[24, 0, 48]), Some(0xfec0_1000));
+}
+
+#[test]
+fn test_io_registers() {
+    let (mut registers, copy) = shared_registers();
+    IoRegisters::write(&mut registers, 0x12, 0x1234);
+    assert_eq!(changed(copy), [(0, 0x12), (0x10, 0x1234)]);
+    assert_eq!(IoRegisters::read(&mut registers, 1), 0x1234);
+    assert_eq!(changed(copy), [(0, 1), (0x10, 0x1234)]);
+}
+
+#[test]
+fn test_cpu_number() {
+    let registers = fake_registers();
+    assert_eq!(cpu_number(&registers), 0xde);
 }
 
 #[test]

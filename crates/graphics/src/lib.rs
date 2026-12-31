@@ -2,6 +2,7 @@
 
 //! Graphics library for peluditOS
 
+mod font;
 mod vga;
 mod write;
 

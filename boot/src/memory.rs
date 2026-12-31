@@ -2,7 +2,7 @@
 //!
 //! The virtual memory of the kernel is split in three parts:
 //! - [`DIRECT_MAP`] contains all of the usable physical memory, see [`phys_to_virt`]. It also contains the registers of
-//!   the devices that we use, see [`DeviceMemory`].
+//!   the devices that we use, and the tables of the firmware. See [`map_registers`] and [`map_firmware_table`].
 //! - [`VIRTUAL_MEMORY`] is used to map pages, see [`map`]. It's followed by the stack of the kernel.
 //! - [`KERNEL_VMA`] contains the kernel and the VGA buffer. `boot/paging.s` maps the first GiB of physical
 //!   memory there, and [`init`] only keeps what the kernel uses.
@@ -35,7 +35,7 @@ use pelu_alloc::{
     },
 };
 use pelu_graphics::kprintln;
-use pelu_interrupts::{InterruptMutex, MapRegisters, Registers};
+use pelu_interrupts::{InterruptMutex, Registers};
 use pelu_multiboot::MultibootInfo;
 
 const GIB: usize = 1 << 30;
@@ -107,6 +107,7 @@ struct Memory {
     address_space: AddressSpace,
     /// The physical memory that is mapped for the kernel, see [`kernel_zones`].
     kernel_zones: Range<usize>,
+    info: MultibootInfo<'static>,
 }
 
 /// The handlers of the interrupts can also allocate memory, so this has to be an [`InterruptMutex`].
@@ -170,12 +171,13 @@ pub fn phys_to_virt(phys_addr: usize) -> *mut u8 {
     (DIRECT_MAP.start + phys_addr) as *mut u8
 }
 
-/// Initializes the physical memory allocator and the heap with the memory map from the bootloader.
+/// Initializes the physical memory allocator and the heap with the memory map from the bootloader. Returns a copy of
+/// the information from the bootloader.
 ///
 /// # Safety
 /// `multiboot_info` has to be the physical address of the multiboot2 information. This function has to
 /// be called only once, since it overwrites the memory after the kernel.
-pub unsafe fn init(multiboot_info: usize) {
+pub unsafe fn init(multiboot_info: usize) -> MultibootInfo<'static> {
     // SAFETY: the caller guarantees that the address is valid, and that we only call this once.
     let (info, info_end) = unsafe { copy_multiboot_info(multiboot_info) };
     let kernel_zones = kernel_zones(info_end);
@@ -250,7 +252,9 @@ pub unsafe fn init(multiboot_info: usize) {
         heap: Heap::new(DIRECT_MAP.start),
         address_space,
         kernel_zones,
+        info,
     });
+    info
 }
 
 /// Returns the zones of physical memory to reserve for the kernel.
@@ -534,34 +538,71 @@ pub unsafe fn unmap<P: Page>(virt_addr: usize) -> Result<Frame<P>, MapError> {
     unsafe { memory.address_space.unmap(virt_addr) }
 }
 
-/// Maps the registers of the devices in [`DIRECT_MAP`], for the drivers.
-pub struct DeviceMemory;
+/// Maps a page of registers in [`DIRECT_MAP`]. Returns `None` if this isn't possible, for example if this is in usable
+/// memory.
+///
+/// # Safety
+/// Same as [`Platform::map_registers`](pelu_interrupts::Platform::map_registers).
+pub unsafe fn map_registers(phys_addr: usize) -> Option<Registers> {
+    if phys_addr >= MAX_PHYSICAL_MEMORY {
+        return None;
+    }
+    let ptr = phys_to_virt(phys_addr);
 
-impl MapRegisters for DeviceMemory {
-    /// Returns `None` if this is in usable memory, because it's already in the direct map.
-    unsafe fn map_registers(&mut self, phys_addr: usize) -> Option<Registers> {
-        if phys_addr >= MAX_PHYSICAL_MEMORY {
-            return None;
-        }
-        let ptr = phys_to_virt(phys_addr);
+    let mut memory = MEMORY.lock();
+    let memory = memory.as_mut().expect("the memory isn't initialized");
+    // SAFETY: this virtual address is only for this physical address. Both are aligned to a page, or this returns an
+    // error. It also returns an error if this is in usable memory, because it's already mapped.
+    unsafe {
+        memory.address_space.map_unowned::<MemCell>(
+            &mut memory.buddy_allocator,
+            ptr as usize,
+            phys_addr,
+            PageFlags::REGISTERS,
+        )
+    }
+    .ok()?;
+    // SAFETY: we just mapped this page without any cache, and we never unmap it. The caller guarantees that it contains
+    // registers which can't corrupt the memory.
+    NonNull::new(ptr).map(|ptr| unsafe { Registers::new(ptr) })
+}
 
-        let mut memory = MEMORY.lock();
-        let memory = memory.as_mut().expect("the memory isn't initialized");
-        // SAFETY: this virtual address is only for this physical address. Both are aligned to a page, or this returns an
-        // error.
-        unsafe {
+/// Maps a part of a table of the firmware in [`DIRECT_MAP`]. Returns `None` if this isn't possible, or if it's in the
+/// memory that the kernel uses.
+///
+/// # Safety
+/// This has to be memory that nothing changes.
+pub unsafe fn map_firmware_table(phys_addr: usize, size: usize) -> Option<&'static [u8]> {
+    let end = phys_addr.checked_add(size)?;
+    if end > MAX_PHYSICAL_MEMORY {
+        return None;
+    }
+
+    let mut memory = MEMORY.lock();
+    let memory = memory.as_mut().expect("the memory isn't initialized");
+    if usable_regions(memory.info).any(|region| phys_addr < region.end && region.start < end) {
+        return None;
+    }
+
+    let start = phys_addr - phys_addr % PAGE_SIZE;
+    for page in (start..end).step_by(PAGE_SIZE) {
+        // SAFETY: this virtual address is only for this physical address, and both are aligned to a page.
+        let result = unsafe {
             memory.address_space.map_unowned::<MemCell>(
                 &mut memory.buddy_allocator,
-                ptr as usize,
-                phys_addr,
-                PageFlags::REGISTERS,
+                DIRECT_MAP.start + page,
+                page,
+                PageFlags::READ_ONLY,
             )
+        };
+        match result {
+            // The tables are often next to each other, or next to the usable memory.
+            Ok(()) | Err(MapError::AlreadyMapped) => {}
+            Err(_) => return None,
         }
-        .ok()?;
-        // SAFETY: we just mapped this page without any cache, and we never unmap it. The caller guarantees that it
-        // contains registers which can't corrupt the memory.
-        NonNull::new(ptr).map(|ptr| unsafe { Registers::new(ptr) })
     }
+    // SAFETY: we just mapped this memory and we never unmap it. The caller guarantees that nothing changes it.
+    Some(unsafe { slice::from_raw_parts(phys_to_virt(phys_addr), size) })
 }
 
 /// Translates a virtual address into a physical address.

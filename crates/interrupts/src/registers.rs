@@ -55,14 +55,3 @@ impl Registers {
         unsafe { self.ptr(register).write_volatile(value) };
     }
 }
-
-/// Maps the registers that the drivers need. This is implemented by the kernel, because it manages the memory.
-pub trait MapRegisters {
-    /// Maps the page of registers at a physical address. Returns `None` if this isn't possible, for example if there is
-    /// normal memory at this address.
-    ///
-    /// # Safety
-    /// These have to be the registers of a device that nothing else uses, and they have to follow the rules of
-    /// [`Registers::new`].
-    unsafe fn map_registers(&mut self, phys_addr: usize) -> Option<Registers>;
-}

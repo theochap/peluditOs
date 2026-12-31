@@ -6,10 +6,12 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
+pelu-acpi = { path = "../crates/acpi" }
 pelu-alloc = { path = "../crates/allocators" }
 pelu-apic = { path = "../crates/apic" }
 pelu-graphics = { path = "../crates/graphics" }
 pelu-interrupts = { path = "../crates/interrupts" }
+pelu-keyboard = { path = "../crates/keyboard" }
 pelu-multiboot = { path = "../crates/multiboot" }
 spin = { version = "0.10.0" }
 

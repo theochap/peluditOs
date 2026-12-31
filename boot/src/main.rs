@@ -10,14 +10,20 @@ use core::{
 };
 
 use pelu_apic::Apic;
-use pelu_graphics::{VGA_STATE, clear_screen, kprintln};
+use pelu_graphics::{VGA_STATE, clear_screen, kprint, kprintln};
 use pelu_interrupts::{
     InterruptController, InterruptsDisabled, LoadedIdt, halt, wait_for_interrupt,
 };
+use pelu_keyboard::Layout;
+use pelu_multiboot::MultibootInfo;
+
+use crate::{keyboard::Keyboard, platform::KernelPlatform};
 
 mod faults;
 mod interrupts;
+mod keyboard;
 mod memory;
+mod platform;
 mod stack;
 
 /// The entrypoint of the kernel, called by `boot/long-mode-entry.s`.
@@ -44,26 +50,36 @@ unsafe fn boot<C: InterruptController>(multiboot_info: usize) -> ! {
     faults::self_test();
 
     // SAFETY: guaranteed by the caller.
-    unsafe { memory::init(multiboot_info) };
+    let info = unsafe { memory::init(multiboot_info) };
 
-    stack::run(|| main(idt))
+    stack::run(|| main(idt, info))
 }
 
 /// The rest of the kernel, which doesn't use the stack of the boot code.
-fn main<C: InterruptController>(idt: LoadedIdt<C>) -> ! {
+fn main<C: InterruptController>(idt: LoadedIdt<C>, info: MultibootInfo<'static>) -> ! {
     memory::self_test();
     kprintln!("Physical memory allocator ready!");
     memory::heap_self_test();
     memory::paging_self_test();
 
-    let _interrupts = interrupts::init(idt);
+    let mut interrupts = interrupts::init(idt, &mut KernelPlatform::new(info));
     interrupts::self_test();
+    let mut keyboard = Keyboard::new(&mut interrupts, Layout::US)
+        .inspect_err(|error| kprintln!("{error}"))
+        .ok();
 
     let name = String::from("peluditOs");
     let message = format!("Hello from the heap of {name}! 6 * 7 = {}", 6 * 7);
     kprintln!("{message}");
 
+    if keyboard.is_some() {
+        kprintln!("Type something:");
+    }
     loop {
+        while let Some(char) = keyboard.as_mut().and_then(Keyboard::read_char) {
+            kprint!("{char}");
+        }
+        // The next interrupt can be the one of the timer, if a key is pressed right before this.
         wait_for_interrupt();
     }
 }

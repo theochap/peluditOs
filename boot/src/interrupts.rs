@@ -1,4 +1,4 @@
-//! The interrupts of the devices. There is only the timer for now.
+//! Sets up the interrupts, and handles the ones of the timer. The drivers handle the ones of their devices.
 //!
 //! This works with any [`InterruptController`], which is chosen in [`crate::kmain`].
 #![forbid(unsafe_code)]
@@ -11,10 +11,9 @@ use core::{
 
 use pelu_graphics::kprintln;
 use pelu_interrupts::{
-    InterruptController, InterruptHandler, Interrupts, LoadedIdt, Timer, wait_for_interrupt,
+    InterruptController, InterruptHandler, Interrupts, LoadedIdt, Platform, Timer,
+    wait_for_interrupt,
 };
-
-use crate::memory::DeviceMemory;
 
 /// The time between two interrupts of the timer.
 const TICK: Duration = Duration::from_millis(10);
@@ -32,8 +31,11 @@ impl<T: Timer> InterruptHandler<T> for Tick {
 }
 
 /// Sets up the controller, enables the interrupts and starts the timer. The memory has to be initialized.
-pub fn init<C: InterruptController>(idt: LoadedIdt<C>) -> Interrupts<C> {
-    let mut interrupts = Interrupts::new(idt, &mut DeviceMemory)
+pub fn init<C: InterruptController>(
+    idt: LoadedIdt<C>,
+    platform: &mut impl Platform,
+) -> Interrupts<C> {
+    let mut interrupts = Interrupts::new(idt, platform)
         .unwrap_or_else(|error| panic!("cannot set up the interrupts: {error}"));
     interrupts
         .timer

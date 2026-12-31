@@ -11,6 +11,8 @@ const TAG_ALIGN: usize = 8;
 
 const TAG_TYPE_END: u32 = 0;
 const TAG_TYPE_MEMORY_MAP: u32 = 6;
+const TAG_TYPE_ACPI_OLD: u32 = 14;
+const TAG_TYPE_ACPI_NEW: u32 = 15;
 
 /// The size of the entry size and the entry version, at the start of the memory map tag.
 const MEMORY_MAP_HEADER_SIZE: usize = 8;
@@ -91,6 +93,15 @@ impl<'a> MultibootInfo<'a> {
         })
     }
 
+    /// Returns a copy of the root pointer of the ACPI tables (the RSDP), if the bootloader found one.
+    ///
+    /// The computers with a recent version of ACPI can have two of them. This returns the new one.
+    pub fn acpi_rsdp(&self) -> Option<&'a [u8]> {
+        let find = |tag_type| self.tags().find(|(other, _)| *other == tag_type);
+        let (_, content) = find(TAG_TYPE_ACPI_NEW).or_else(|| find(TAG_TYPE_ACPI_OLD))?;
+        Some(content)
+    }
+
     /// Iterates over the regions of the memory map.
     ///
     /// Returns `None` if the bootloader didn't provide a valid memory map.
@@ -149,6 +160,41 @@ mod tests {
                 (0xfd00000000, 0x300000000, false),
             ]
         );
+    }
+
+    #[test]
+    fn test_acpi_rsdp() {
+        let info = MultibootInfo::new(QEMU_6G).unwrap();
+        let rsdp = info.acpi_rsdp().unwrap();
+        assert_eq!(rsdp.len(), 20);
+        assert_eq!(rsdp[..8], *b"RSD PTR ");
+
+        /// Creates the information structure from tags with a content of 8 bytes.
+        fn info_with_tags(tags: &[(u32, [u8; 8])]) -> Vec<u8> {
+            let size = HEADER_SIZE + (tags.len() + 1) * TAG_HEADER_SIZE + tags.len() * 8;
+            let mut info = [size as u32, 0].map(u32::to_le_bytes).concat();
+            for (tag_type, content) in tags {
+                info.extend([*tag_type, 16].map(u32::to_le_bytes).concat());
+                info.extend(content);
+            }
+            info.extend([TAG_TYPE_END, 8].map(u32::to_le_bytes).concat());
+            info
+        }
+
+        // The new one is always used, whatever their order is.
+        let old = (TAG_TYPE_ACPI_OLD, *b"old rsdp");
+        let new = (TAG_TYPE_ACPI_NEW, *b"new rsdp");
+        for (tags, expected) in [
+            (vec![], None),
+            (vec![old], Some(&old.1)),
+            (vec![new], Some(&new.1)),
+            (vec![old, new], Some(&new.1)),
+            (vec![new, old], Some(&new.1)),
+        ] {
+            let info = info_with_tags(&tags);
+            let rsdp = MultibootInfo::new(&info).unwrap().acpi_rsdp();
+            assert_eq!(rsdp, expected.map(|rsdp| &rsdp[..]));
+        }
     }
 
     #[test]

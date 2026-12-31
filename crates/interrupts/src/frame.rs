@@ -4,10 +4,15 @@ use core::fmt;
 ///
 /// The handlers can't change it, because it's restored when they return:
 /// ```compile_fail,E0594
-/// use pelu_interrupts::{FaultFrame, Handler, faults::{Breakpoint, NoInfo}};
+/// use pelu_interrupts::{DefaultHandler, FaultFrame, Handler, faults::{Breakpoint, Fault, NoInfo}};
 ///
-/// struct Skip;
-/// impl Handler<Breakpoint> for Skip {
+/// struct Faults;
+/// # impl DefaultHandler for Faults {
+/// #     fn handle_default<F: Fault>(_frame: &FaultFrame, _info: F::Info) -> F::Output {
+/// #         loop {}
+/// #     }
+/// # }
+/// impl Handler<Breakpoint> for Faults {
 ///     fn handle(frame: &FaultFrame, _info: NoInfo) {
 ///         frame.rip += 1;
 ///     }

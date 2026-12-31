@@ -19,6 +19,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "pelu-acpi"
+version = "0.1.0"
+
+[[package]]
 name = "pelu-alloc"
 version = "0.1.0"
 
@@ -26,6 +30,7 @@ version = "0.1.0"
 name = "pelu-apic"
 version = "0.1.0"
 dependencies = [
+ "pelu-acpi",
  "pelu-interrupts",
  "spin",
 ]
@@ -44,6 +49,10 @@ version = "0.1.0"
 dependencies = [
  "spin",
 ]
+
+[[package]]
+name = "pelu-keyboard"
+version = "0.1.0"
 
 [[package]]
 name = "pelu-multiboot"
