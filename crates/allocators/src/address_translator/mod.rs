@@ -15,7 +15,7 @@ pub use virtual_mem_table::{AddressTranslationError, PageFlags};
 use virtual_mem_table::{
     SetEntryError, TableOrLargePage, VirtualMemCell, VirtualMemCellExt, VirtualMemTable,
 };
-use x86_types::{X86P2, X86P4};
+use x86_types::{X86P1, X86P2, X86P4};
 
 use crate::physical_alloc::{
     frame::{Frame, FrameAllocator},
@@ -325,6 +325,52 @@ impl AddressSpace {
     pub unsafe fn unmap_unowned<P: Page>(&mut self, virt_addr: usize) -> Result<(), MapError> {
         self.check_addr_outside::<P>(virt_addr)?;
         self.remove_page::<P>(virt_addr).map(|_| ())
+    }
+
+    /// Replaces a large page by small ones that map the same memory, to choose what is allowed for each of them.
+    ///
+    /// `flags` is called with the virtual address of each small page. The page isn't mapped anymore if it returns
+    /// `None`. This has to be outside of the range used by [`Self::map`].
+    ///
+    /// # Safety
+    /// The code that uses this memory has to respect the new flags.
+    pub unsafe fn split_unowned(
+        &mut self,
+        allocator: &mut impl FrameAllocator<MemCell>,
+        virt_addr: usize,
+        flags: impl Fn(usize) -> Option<PageFlags>,
+    ) -> Result<(), MapError> {
+        self.check_addr_outside::<MemZone512>(virt_addr)?;
+        let AddressSpace {
+            phys_offset, flush, ..
+        } = *self;
+        let cell = self
+            .p2_table(virt_addr)
+            .ok_or(MapError::NotMapped)?
+            .entry_mut(virt_addr);
+        let phys_addr = match cell.get() {
+            TableOrLargePage::LargePage(page) => page.phys_addr(),
+            TableOrLargePage::PageTable(_) => return Err(MapError::NotMapped),
+        };
+        let small_pages = (0..<MemZone512 as MemZoneExt>::SIZE)
+            .step_by(<MemCell as MemZoneExt>::SIZE)
+            .map(|offset| (virt_addr + offset, phys_addr + offset));
+
+        // Fill the table before using it, because the page may contain this code.
+        let mut table = VirtualMemCell::<X86P1>::EMPTY;
+        let p1_table = create_table(&mut table, allocator, phys_offset)?;
+        for (virt_addr, phys_addr) in small_pages.clone() {
+            if let Some(flags) = flags(virt_addr) {
+                p1_table.set_entry(virt_addr, VirtualMemCell::page(phys_addr, flags))?;
+            }
+        }
+        *cell = VirtualMemCell::from_table(table);
+
+        // The CPU is allowed to store a large page as several small ones.
+        for (virt_addr, _) in small_pages {
+            flush(virt_addr);
+        }
+        Ok(())
     }
 
     /// Translates a virtual address into a physical address.
