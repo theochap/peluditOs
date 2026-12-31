@@ -1,7 +1,7 @@
 use core::fmt::Write;
 
 use crate::{
-    VGA_STATE,
+    VGA_STATE, font,
     vga::{Char, Color, Coord, VGA_HEIGHT, VGA_WIDTH, VgaState},
 };
 
@@ -33,15 +33,9 @@ impl VgaState {
             '\r' => self.curr_coord.column = 0,
             '\t' => self.curr_coord.column = (self.curr_coord.column + 4).min(VGA_WIDTH),
             _ => {
-                // Ensure the character is a valid ASCII character
-                let char = if ('\x20'..='\x7F').contains(&char) {
-                    Char::new(char as u8, Color::White)
-                } else {
-                    // If the character is not a valid ASCII character we print a white box.
-                    Char::new(0xFE, Color::White)
-                };
-
-                self.put_char(char);
+                // If the font doesn't have the character we print a white box.
+                let index = font::index(char).unwrap_or(0xFE);
+                self.put_char(Char::new(index, Color::White));
             }
         }
     }
