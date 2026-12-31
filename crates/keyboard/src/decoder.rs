@@ -1,87 +1,96 @@
 //! Converts the bytes of the keyboard into characters.
 
-/// The characters of the keys of a US keyboard, with and without shift. The position is the number of the key.
-///
-/// The keys that don't have a character use `\0`.
-const CHARS: &[u8; 0x3a] =
-    b"\0\x001234567890-=\0\tqwertyuiop[]\n\0asdfghjkl;'`\0\\zxcvbnm,./\0*\0 ";
-const SHIFT_CHARS: &[u8; 0x3a] =
-    b"\0\0!@#$%^&*()_+\0\tQWERTYUIOP{}\n\0ASDFGHJKL:\"~\0|ZXCVBNM<>?\0*\0 ";
+use core::mem;
+
+use crate::layout::{Layout, Modifiers};
 
 /// Set in the byte when the key is released.
 const RELEASED: u8 = 1 << 7;
 const LEFT_SHIFT: u8 = 0x2a;
 const RIGHT_SHIFT: u8 = 0x36;
 const CAPS_LOCK: u8 = 0x3a;
-/// These bytes are followed by one or two bytes, which have another meaning.
+/// The left alt key, or the right one if it's after [`EXTENDED`].
+const ALT: u8 = 0x38;
+/// The next byte has another meaning.
 const EXTENDED: u8 = 0xe0;
+/// The next two bytes have another meaning. This is only used by the pause key.
 const EXTENDED_TWICE: u8 = 0xe1;
 
-/// Converts the bytes of the keyboard into the characters of a US keyboard.
+/// Converts the bytes of the keyboard into characters.
 ///
 /// ```
-/// use pelu_keyboard::Decoder;
+/// use pelu_keyboard::{Decoder, Layout};
 ///
-/// let mut decoder = Decoder::new();
+/// let mut decoder = Decoder::new(Layout::US);
 /// assert_eq!(decoder.add(0x23), Some('h'));
 /// // The key is released.
 /// assert_eq!(decoder.add(0xa3), None);
 /// assert_eq!(decoder.add(0x17), Some('i'));
 /// ```
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct Decoder {
+    layout: Layout,
     is_left_shift_pressed: bool,
     is_right_shift_pressed: bool,
+    is_alt_gr_pressed: bool,
     is_caps_lock_on: bool,
     is_caps_lock_pressed: bool,
+    /// Whether the last byte was [`EXTENDED`].
+    is_extended: bool,
     /// The number of bytes to ignore.
     num_ignored: u8,
 }
 
 impl Decoder {
-    pub fn new() -> Self {
-        Self::default()
+    pub fn new(layout: Layout) -> Self {
+        Self {
+            layout,
+            is_left_shift_pressed: false,
+            is_right_shift_pressed: false,
+            is_alt_gr_pressed: false,
+            is_caps_lock_on: false,
+            is_caps_lock_pressed: false,
+            is_extended: false,
+            num_ignored: 0,
+        }
     }
 
     /// Adds the next byte of the keyboard. Returns a character if this is a key that has one, and it's pressed.
     pub fn add(&mut self, scancode: u8) -> Option<char> {
         if self.num_ignored > 0 {
             self.num_ignored -= 1;
-            // The enter key and the slash of the numeric keypad are the only ones with a character.
             return None;
         }
 
+        let is_extended = mem::take(&mut self.is_extended);
         let is_pressed = scancode & RELEASED == 0;
         match scancode {
-            EXTENDED => self.num_ignored = 1,
+            EXTENDED => self.is_extended = true,
             EXTENDED_TWICE => self.num_ignored = 2,
-            _ => match scancode & !RELEASED {
-                LEFT_SHIFT => self.is_left_shift_pressed = is_pressed,
-                RIGHT_SHIFT => self.is_right_shift_pressed = is_pressed,
-                CAPS_LOCK => {
+            _ => match (is_extended, scancode & !RELEASED) {
+                (true, ALT) => self.is_alt_gr_pressed = is_pressed,
+                // The enter key and the slash of the numeric keypad are the only other ones with a character.
+                (true, _) => {}
+                (false, LEFT_SHIFT) => self.is_left_shift_pressed = is_pressed,
+                (false, RIGHT_SHIFT) => self.is_right_shift_pressed = is_pressed,
+                (false, CAPS_LOCK) => {
                     // The keyboard sends the same byte again while the key is pressed.
                     self.is_caps_lock_on ^= is_pressed && !self.is_caps_lock_pressed;
                     self.is_caps_lock_pressed = is_pressed;
                 }
-                key if is_pressed => return self.char(key),
-                _ => {}
+                (false, key) if is_pressed => return self.layout.char(key, self.modifiers()),
+                (false, _) => {}
             },
         }
         None
     }
 
-    fn char(&self, key: u8) -> Option<char> {
-        let is_shift_pressed = self.is_left_shift_pressed || self.is_right_shift_pressed;
-        let is_letter = CHARS.get(key as usize)?.is_ascii_alphabetic();
-        // The caps lock key only changes the letters.
-        let chars = if is_shift_pressed ^ (self.is_caps_lock_on && is_letter) {
-            SHIFT_CHARS
-        } else {
-            CHARS
-        };
-        Some(chars[key as usize])
-            .filter(|char| *char != 0)
-            .map(char::from)
+    fn modifiers(&self) -> Modifiers {
+        Modifiers {
+            shift: self.is_left_shift_pressed || self.is_right_shift_pressed,
+            caps_lock: self.is_caps_lock_on,
+            alt_gr: self.is_alt_gr_pressed,
+        }
     }
 }
 
@@ -90,9 +99,14 @@ mod tests {
     use std::string::String;
 
     use super::*;
+    use crate::layout::tests::FRENCH;
 
     fn decode(scancodes: &[u8]) -> String {
-        let mut decoder = Decoder::new();
+        decode_with(Layout::US, scancodes)
+    }
+
+    fn decode_with(layout: Layout, scancodes: &[u8]) -> String {
+        let mut decoder = Decoder::new(layout);
         scancodes
             .iter()
             .filter_map(|byte| decoder.add(*byte))
@@ -107,6 +121,7 @@ mod tests {
             (0x0f, "\tqwertyuiop[]\n", "\tQWERTYUIOP{}\n"),
             (0x1e, "asdfghjkl;'`", "ASDFGHJKL:\"~"),
             (0x2b, "\\zxcvbnm,./", "|ZXCVBNM<>?"),
+            (0x56, "<", ">"),
             (0x37, "*", "*"),
             (0x39, " ", " "),
         ] {
@@ -122,7 +137,8 @@ mod tests {
         let others = (0..0x80).filter(|key| decode(&[*key]).is_empty());
         let expected = [0, 1, 0x0e, 0x1d, 0x2a, 0x36, 0x38]
             .into_iter()
-            .chain(0x3a..0x80);
+            .chain(0x3a..0x56)
+            .chain(0x57..0x80);
         assert!(others.eq(expected));
     }
 
@@ -148,6 +164,26 @@ mod tests {
         assert_eq!(decode(&[0x3a, 0x3a, 0xba, 0x1e]), "A");
         // The shift key does the opposite, but only for the letters.
         assert_eq!(decode(&[0x3a, 0xba, 0x2a, 0x1e, 0x02, 0xaa, 0x1e]), "a!A");
+    }
+
+    #[test]
+    fn test_alt_gr() {
+        // The right alt key is pressed, then released.
+        let keys = [0x0b, 0xe0, 0x38, 0x0b, 0x8b, 0xe0, 0xb8, 0x0b];
+        assert_eq!(decode_with(FRENCH, &keys), "à@à");
+        assert_eq!(decode(&keys), "000");
+        // The left one doesn't change anything.
+        assert_eq!(decode_with(FRENCH, &[0x38, 0x0b, 0xb8, 0x0b]), "àà");
+    }
+
+    #[test]
+    fn test_layout() {
+        // The same keys on both keyboards
+        let keys = [
+            0x1e, 0x2c, 0x32, 0x2a, 0x1e, 0x03, 0xaa, 0x3a, 0xba, 0x1e, 0x03,
+        ];
+        assert_eq!(decode(&keys), "azmA@A2");
+        assert_eq!(decode_with(FRENCH, &keys), "qw,Q2Qé");
     }
 
     #[test]

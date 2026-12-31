@@ -130,7 +130,8 @@ The kernel uses the types of the `alloc` crate (`Box`, `Vec`, `BTreeMap`...), no
 ### Keyboard (`crates/keyboard`)
 
 - **init** / **read_scancode** (`controller.rs`): The PS/2 controller. The next interrupt is only sent when there is nothing left to read
-- **Decoder** (`decoder.rs`): Converts the bytes into the characters of a US keyboard
+- **Decoder** (`decoder.rs`): Converts the bytes into characters, with the `Layout` that it receives
+- **Layout** (`layout.rs`): The characters of the 4 rows of keys, without any other key, with shift and with AltGr. The number of keys is checked at compile time. The kernel chooses it in `main`, and only the US one exists for now
 
 ### Testing Strategy
 The allocator crate uses conditional compilation for testing:

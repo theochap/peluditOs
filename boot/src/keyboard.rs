@@ -4,7 +4,7 @@
 use alloc::collections::VecDeque;
 
 use pelu_interrupts::{InterruptController, InterruptMutex, Interrupts, Line};
-use pelu_keyboard::{Decoder, KeyboardNotFound};
+use pelu_keyboard::{Decoder, KeyboardNotFound, Layout};
 
 /// The number of bytes to store. The next ones are lost if nothing reads them.
 const MAX_SCANCODES: usize = 256;
@@ -33,6 +33,7 @@ impl Keyboard {
     /// Sets up the keyboard and enables its interrupt.
     pub fn new<C: InterruptController>(
         interrupts: &mut Interrupts<C>,
+        layout: Layout,
     ) -> Result<Self, KeyboardNotFound> {
         pelu_keyboard::init()?;
         SCANCODES.lock().reserve(MAX_SCANCODES);
@@ -42,7 +43,7 @@ impl Keyboard {
         // There was no interrupt for the keys that were pressed before.
         receive();
         Ok(Self {
-            decoder: Decoder::new(),
+            decoder: Decoder::new(layout),
         })
     }
 

@@ -14,6 +14,7 @@ use pelu_graphics::{VGA_STATE, clear_screen, kprint, kprintln};
 use pelu_interrupts::{
     InterruptController, InterruptsDisabled, LoadedIdt, halt, wait_for_interrupt,
 };
+use pelu_keyboard::Layout;
 use pelu_multiboot::MultibootInfo;
 
 use crate::{keyboard::Keyboard, platform::KernelPlatform};
@@ -63,7 +64,7 @@ fn main<C: InterruptController>(idt: LoadedIdt<C>, info: MultibootInfo<'static>)
 
     let mut interrupts = interrupts::init(idt, &mut KernelPlatform::new(info));
     interrupts::self_test();
-    let mut keyboard = Keyboard::new(&mut interrupts)
+    let mut keyboard = Keyboard::new(&mut interrupts, Layout::US)
         .inspect_err(|error| kprintln!("{error}"))
         .ok();
 
