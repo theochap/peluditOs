@@ -40,10 +40,13 @@ impl<F: Fault> StackFor<F> for CurrentStack {
 ///
 /// And it can't be used twice:
 /// ```compile_fail,E0382
-/// use pelu_interrupts::{Idt, Ist, faults::DefaultHandler};
+/// use pelu_interrupts::{Idt, InterruptController, InterruptHandler, Ist, faults::FaultHandlers};
 ///
-/// fn two_tables<H: DefaultHandler>(backup_stack: Ist<1>) -> [Idt; 2] {
-///     [Idt::new::<H>(backup_stack), Idt::new::<H>(backup_stack)]
+/// static IDTS: [spin::Once<Idt>; 2] = [const { spin::Once::new() }; 2];
+///
+/// fn two_tables<C: InterruptController, F: FaultHandlers, T: InterruptHandler<C::Timer>>(backup_stack: Ist<1>) {
+///     let _ = Idt::load::<C, F, T>(&IDTS[0], backup_stack);
+///     let _ = Idt::load::<C, F, T>(&IDTS[1], backup_stack);
 /// }
 /// ```
 pub struct Ist<const N: u8>(());

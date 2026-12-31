@@ -313,14 +313,14 @@ macro_rules! faults {
         }),*];
         const _: () = check_faults(FAULTS);
 
-        /// A type that handles every fault.
-        pub trait DefaultHandler: $(Handler<$name> +)* {}
-        impl<H: $(Handler<$name> +)*> DefaultHandler for H {}
+        /// A type that handles all of the faults.
+        pub trait FaultHandlers: $(Handler<$name> +)* {}
+        impl<H: $(Handler<$name> +)*> FaultHandlers for H {}
 
         impl Idt {
-            /// Sets the handler of every fault.
-            pub(crate) fn set_all<H: DefaultHandler>(&mut self) {
-                $(self.set::<$name, H>();)*
+            /// Sets the handlers of all the faults.
+            pub(crate) fn set_faults<H: FaultHandlers>(&mut self) {
+                $(self.set_fault::<$name, H>();)*
             }
         }
     };

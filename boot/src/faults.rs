@@ -9,21 +9,24 @@ use core::fmt::Write;
 
 use pelu_graphics::{VGA_STATE, kprintln};
 use pelu_interrupts::{
-    BackupStack, FaultFrame, Handler, Idt, InterruptController, LoadedIdt, Segments, breakpoint,
+    BackupStack, DefaultHandler, FaultFrame, Handler, Idt, InterruptController, LoadedIdt,
+    Segments, breakpoint,
     faults::{Breakpoint, DoubleFault, DoubleFaultInfo, Fault, FaultInfo, NoInfo},
+    use_default_handler,
 };
-use spin::{Mutex, MutexGuard};
+use spin::{Mutex, MutexGuard, Once};
 
 use crate::{interrupts::Tick, memory::KERNEL_STACK_GUARD, stop};
 
 /// The size of the stack used for the double faults, which only print a message.
 const BACKUP_STACK_SIZE: usize = 16 << 10;
 
-/// Prints what happened and stops the kernel.
-struct Report;
+/// The handlers of all the faults.
+struct Faults;
 
-impl<F: Fault> Handler<F> for Report {
-    fn handle(frame: &FaultFrame, info: F::Info) -> F::Output {
+/// Prints what happened and stops the kernel.
+impl DefaultHandler for Faults {
+    fn handle_default<F: Fault>(frame: &FaultFrame, info: F::Info) -> F::Output {
         if F::Info::HAS_ERROR_CODE {
             stop(format_args!("{}: {info}\n{frame}", F::NAME))
         } else {
@@ -32,22 +35,8 @@ impl<F: Fault> Handler<F> for Report {
     }
 }
 
-/// A stack overflow is a page fault that can't be handled, because the stack is full. This causes a double fault.
-struct ReportDoubleFault;
-
-impl Handler<DoubleFault> for ReportDoubleFault {
-    fn handle(frame: &FaultFrame, info: DoubleFaultInfo) -> ! {
-        if KERNEL_STACK_GUARD.contains(&info.page_fault_address()) {
-            stop(format_args!("Stack overflow\n{frame}"))
-        }
-        <Report as Handler<DoubleFault>>::handle(frame, info)
-    }
-}
-
 /// Prints a message and continues.
-struct Continue;
-
-impl Handler<Breakpoint> for Continue {
+impl Handler<Breakpoint> for Faults {
     fn handle(frame: &FaultFrame, _info: NoInfo) {
         // Skip the message if the breakpoint is in the code that prints.
         if let Some(mut vga) = VGA_STATE.try_lock() {
@@ -56,6 +45,22 @@ impl Handler<Breakpoint> for Continue {
     }
 }
 
+/// A stack overflow is a page fault that can't be handled, because the stack is full. This causes a double fault.
+impl Handler<DoubleFault> for Faults {
+    fn handle(frame: &FaultFrame, info: DoubleFaultInfo) -> ! {
+        if KERNEL_STACK_GUARD.contains(&info.page_fault_address()) {
+            stop(format_args!("Stack overflow\n{frame}"))
+        }
+        Self::handle_default::<DoubleFault>(frame, info)
+    }
+}
+
+use_default_handler!(
+    Faults: DivideError, Debug, NonMaskable, Overflow, BoundRange, InvalidOpcode, DeviceNotAvailable, InvalidTss,
+    SegmentNotPresent, StackSegment, GeneralProtection, PageFault, X87FloatingPoint, AlignmentCheck, MachineCheck,
+    SimdFloatingPoint, Virtualization, ControlProtection, HypervisorInjection, VmmCommunication, Security,
+);
+
 /// Sets up the handlers. This has to be called first, because a fault resets the computer without them.
 ///
 /// The IDT can't be changed after this, so it also contains the handlers of the interrupts. They are disabled until the
@@ -63,9 +68,9 @@ impl Handler<Breakpoint> for Continue {
 pub fn init<C: InterruptController>() -> LoadedIdt<C> {
     static SEGMENTS: Mutex<Segments> = Mutex::new(Segments::new());
     static BACKUP_STACK: Mutex<BackupStack<BACKUP_STACK_SIZE>> = Mutex::new(BackupStack::new());
-    static IDT: Mutex<Option<Idt>> = Mutex::new(None);
+    static IDT: Once<Idt> = Once::new();
 
-    /// The CPU uses the value until it's turned off, so the lock is never released.
+    /// The CPU changes these values until it's turned off, so the lock is never released.
     fn take<T>(value: &'static Mutex<T>) -> &'static mut T {
         MutexGuard::leak(
             value
@@ -78,10 +83,7 @@ pub fn init<C: InterruptController>() -> LoadedIdt<C> {
         .load(take(&BACKUP_STACK))
         .expect("the segments are already loaded");
 
-    let idt = take(&IDT).insert(Idt::new::<Report>(backup_stack));
-    idt.set::<Breakpoint, Continue>();
-    idt.set::<DoubleFault, ReportDoubleFault>();
-    idt.load_with_interrupts::<C, Tick>()
+    Idt::load::<C, Faults, Tick>(&IDT, backup_stack)
 }
 
 /// Checks that we can continue after a fault.

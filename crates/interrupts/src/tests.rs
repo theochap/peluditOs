@@ -13,23 +13,26 @@ use std::{
 };
 
 use crate::{
-    FaultFrame, Handler, Idt, Interrupt, InterruptController, InterruptEntry, InterruptHandler,
-    InterruptMutex, Interrupts, InterruptsDisabled, Ist, Line, LoadedIdt, Platform, Register,
-    Registers, Segments, Timer, UnavailableLine, UnsupportedPeriod,
+    DefaultHandler, FaultFrame, Handler, Idt, Interrupt, InterruptController, InterruptEntry,
+    InterruptHandler, InterruptMutex, Interrupts, InterruptsDisabled, Ist, Line, LoadedIdt,
+    Platform, Register, Registers, Segments, Timer, UnavailableLine, UnsupportedPeriod,
     controller::{check_interrupts, line_entries},
     cpu::{self, FAKE_INTERRUPT_FLAG},
     faults::*,
     idt::{Entry, FaultStub},
     segments::{CODE_DESCRIPTOR, CODE_SELECTOR, TSS_SELECTOR, Tss, tss_descriptor},
+    use_default_handler,
 };
 
 struct Stop;
 
-impl<F: Fault> Handler<F> for Stop {
-    fn handle(_frame: &FaultFrame, _info: F::Info) -> F::Output {
+impl DefaultHandler for Stop {
+    fn handle_default<F: Fault>(_frame: &FaultFrame, _info: F::Info) -> F::Output {
         unreachable!()
     }
 }
+
+impl<F: Fault> Handler<F> for Stop {}
 
 /// The values are from the AMD64 manual, volume 2, section 8.2.
 #[test]
@@ -127,36 +130,71 @@ fn test_idt_entry() {
 
 #[test]
 fn test_idt() {
-    struct Other;
-    impl Handler<PageFault> for Other {
-        fn handle(_frame: &FaultFrame, _info: PageFaultInfo) {}
-    }
-
-    let mut idt = Idt::new::<Stop>(Ist::FAKE);
+    let idt = Idt::new::<FakeController, Stop, Tick>(Ist::FAKE);
     assert_eq!((&raw const idt).addr() % 16, 0);
     assert_eq!(size_of::<Idt>(), 4096);
 
-    // All of the faults have an entry, and there is nothing else.
+    let lines = line_entries::<FakeController>();
+    let interrupts: Vec<InterruptEntry> = [InterruptEntry::new::<FakeTimer, Tick>()]
+        .into_iter()
+        .chain(FakeController::INTERNAL_INTERRUPTS.iter().copied())
+        .chain(lines)
+        .collect();
+    assert_eq!(interrupts.len(), 1 + 2 + 16);
+
+    // All of the faults and of the interrupts have an entry, and there is nothing else.
     for (vector, entry) in idt.0.iter().enumerate() {
-        match FAULTS.iter().find(|fault| fault.vector as usize == vector) {
-            Some(fault) => {
-                let (addr, segment, ist, flags) = decode(*entry);
+        let has_vector = |other: u8| other as usize == vector;
+        let fault = FAULTS.iter().find(|fault| has_vector(fault.vector));
+        let interrupt = interrupts.iter().find(|entry| has_vector(entry.vector));
+        let (addr, segment, ist, flags) = decode(*entry);
+        match (fault, interrupt) {
+            (Some(fault), None) => {
                 assert_ne!(addr, 0);
                 assert_eq!((segment, ist, flags), (CODE_SELECTOR, fault.ist, 0x8e));
             }
-            None => assert_eq!(*entry, Entry::EMPTY),
+            (None, Some(interrupt)) => {
+                assert_eq!(addr, (interrupt.stub as *const ()).addr() as u64);
+                assert_eq!((segment, ist, flags), (CODE_SELECTOR, 0, 0x8e));
+            }
+            (None, None) => assert_eq!(*entry, Entry::EMPTY),
+            (Some(_), Some(_)) => panic!("the vector {vector} is used twice"),
         }
     }
     let stub = cpu::stub::<FaultStub<DoubleFault, Stop>> as *const ();
     assert_eq!(decode(idt.0[8]).0, stub.addr() as u64);
+}
 
-    // This only changes one of them.
-    let previous = idt.0;
-    idt.set::<PageFault, Other>();
-    let stub = cpu::stub::<FaultStub<PageFault, Other>> as *const ();
-    assert_eq!(decode(idt.0[14]).0, stub.addr() as u64);
-    let changed: Vec<usize> = (0..256).filter(|&i| idt.0[i] != previous[i]).collect();
-    assert_eq!(changed, [14]);
+/// The faults use their own handler if there is one, and the default one otherwise.
+#[test]
+fn test_default_handler() {
+    struct Faults;
+
+    impl DefaultHandler for Faults {
+        fn handle_default<F: Fault>(_frame: &FaultFrame, info: F::Info) -> F::Output {
+            add_event(&format!("default {}: {info}", F::NAME));
+            // SAFETY: this is only used for the faults that can return, so the type is `()`.
+            unsafe { core::mem::transmute_copy(&()) }
+        }
+    }
+
+    impl Handler<Breakpoint> for Faults {
+        fn handle(_frame: &FaultFrame, _info: NoInfo) {
+            add_event("breakpoint");
+        }
+    }
+
+    use_default_handler!(Faults: DivideError, GeneralProtection);
+
+    raise_and_check::<DivideError, Faults>(0);
+    raise_and_check::<Breakpoint, Faults>(0);
+    raise_and_check::<GeneralProtection, Faults>(0x10);
+    let expected = [
+        "default Divide error: no error code",
+        "breakpoint",
+        "default General protection fault: caused by the entry 2 of the GDT",
+    ];
+    assert_eq!(EVENTS.take(), expected);
 }
 
 #[test]
@@ -352,6 +390,12 @@ thread_local! {
 /// Stores what it receives. The handlers can't panic, because there isn't any code to unwind the stack after them.
 struct Record;
 
+impl DefaultHandler for Record {
+    fn handle_default<F: Fault>(_frame: &FaultFrame, _info: F::Info) -> F::Output {
+        unreachable!()
+    }
+}
+
 impl<F: Fault<Output = ()>> Handler<F> for Record {
     fn handle(frame: &FaultFrame, _info: F::Info) {
         #[repr(align(16))]
@@ -423,6 +467,11 @@ fn test_stub() {
 #[test]
 fn test_fault_in_handler() {
     struct Nested;
+    impl DefaultHandler for Nested {
+        fn handle_default<F: Fault>(_frame: &FaultFrame, _info: F::Info) -> F::Output {
+            unreachable!()
+        }
+    }
     impl Handler<Breakpoint> for Nested {
         fn handle(frame: &FaultFrame, info: NoInfo) {
             raise_and_check::<GeneralProtection, Record>(8);
@@ -686,28 +735,6 @@ fn test_line() {
     }
 }
 
-#[test]
-fn test_set_interrupts() {
-    let mut idt = Idt::new::<Stop>(Ist::FAKE);
-    let previous = idt.0;
-    idt.set_interrupts::<FakeController, Tick>();
-
-    let changed: Vec<usize> = (0..256).filter(|&i| idt.0[i] != previous[i]).collect();
-    let expected: Vec<usize> = [39, 48].into_iter().chain(64..80).chain([255]).collect();
-    assert_eq!(changed, expected);
-    let lines = line_entries::<FakeController>();
-    let timer = InterruptEntry::new::<FakeTimer, Tick>();
-    for entry in [timer]
-        .iter()
-        .chain(FakeController::INTERNAL_INTERRUPTS)
-        .chain(&lines)
-    {
-        let addr = (entry.stub as *const ()).addr() as u64;
-        let expected = (addr, CODE_SELECTOR, 0, 0x8e);
-        assert_eq!(decode(idt.0[entry.vector as usize]), expected);
-    }
-}
-
 /// These checks run at compile time, so make sure that they find the mistakes.
 #[test]
 fn test_check_interrupts() {
@@ -792,10 +819,9 @@ impl InterruptHandler<OldTimer> for Tick {
 
 #[test]
 fn test_timer_on_a_line() {
-    let mut idt = Idt::new::<Stop>(Ist::FAKE);
-    idt.set_interrupts::<OldController, Tick>();
+    let idt = Idt::new::<OldController, Stop, Tick>(Ist::FAKE);
 
-    // The handler of the timer replaces the one of the line.
+    // The timer uses the vector of its line.
     let timer = InterruptEntry::new::<OldTimer, Tick>();
     let lines = line_entries::<OldController>();
     for (i, entry) in [timer].iter().chain(&lines[1..]).enumerate() {

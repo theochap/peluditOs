@@ -60,7 +60,7 @@ pub(crate) fn load_segments(gdt: &'static mut Gdt) {
 pub(crate) fn load_idt(idt: &'static Idt) {
     let pointer = TablePointer::new(&raw const *idt);
     // SAFETY: the table is never freed or changed. All of its entries contain valid stubs, because they can only be set
-    // by the functions of `Idt`. The code segment and the backup stack are ready, because `Idt::new` needs the proof
+    // by the functions of `Idt`. The code segment and the backup stack are ready, because `Idt::load` needs the proof
     // returned by `Segments::load`.
     unsafe { asm!("lidt [{}]", in(reg) &pointer, options(readonly, nostack, preserves_flags)) };
 }

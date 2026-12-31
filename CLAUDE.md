@@ -110,7 +110,8 @@ The kernel uses the types of the `alloc` crate (`Box`, `Vec`, `BTreeMap`...), no
 ### Fault Handling (`crates/interrupts`)
 
 - **Faults** (`faults.rs`): Each fault is a type that implements `Fault`. The `faults!` table is the only place that describes them: vector, what the handler receives, if it can return, and which stack it uses
-- **Handler** (`idt.rs`): Implemented for an empty type, and given to `Idt::set`. `Idt::new` needs a default handler for all of the faults
+- **Handler** / **DefaultHandler** (`idt.rs`): One type handles all of the faults, with an implementation for each of them. The ones that don't need anything special use the default handler, and are listed with `use_default_handler!`. A forgotten fault doesn't compile
+- **Idt** (`idt.rs`): `Idt::load` sets the handlers of all the faults and interrupts at once, stores the table in a `Once`, and gives its address to the CPU
 - **Segments** (`segments.rs`): The GDT and the TSS. Loading them returns an `Ist`, the proof that the backup stack is ready
 - **cpu.rs**: The assembly code, and most of the unsafe code of the crate
 - The handlers of the kernel are in `boot/src/faults.rs`. They can't wait for a lock, because the code that caused the fault may be holding it

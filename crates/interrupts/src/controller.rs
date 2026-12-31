@@ -280,7 +280,7 @@ pub(crate) const fn check_interrupts(
 
 /// The proof that the CPU uses an IDT with the handlers of the interrupts of the controller `C`.
 ///
-/// This can only be created by [`Idt::load_with_interrupts`](crate::Idt::load_with_interrupts):
+/// This can only be created by [`Idt::load`](crate::Idt::load):
 /// ```compile_fail,E0423
 /// use pelu_interrupts::{InterruptController, LoadedIdt};
 ///
