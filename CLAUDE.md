@@ -128,7 +128,7 @@ The kernel uses the types of the `alloc` crate (`Box`, `Vec`, `BTreeMap`...), no
 - **Registers** (`interrupts/src/registers.rs`): Safe access to the registers of a device. The kernel maps them for the drivers, which use the `Platform` trait
 - **Apic** (`apic/src/controller.rs`): Contains the local APIC with its timer (`local.rs`), and the I/O APIC that the devices are connected to (`io.rs`). `LocalRegisters` (`registers.rs`) hides how the registers of the local APIC are accessed: in the memory, or with registers of the CPU if the firmware turned on the x2APIC mode. The speed of the timer is reported by some CPUs (`crystal.rs`), and measured with the PIT otherwise (`pit.rs`). The old controller is turned off (`pic.rs`)
 - **AcpiTables** / **Madt** (`acpi/src/`): Finds the ACPI tables, and reads the one about the interrupts. A line isn't always connected to the input with the same number: the timer is usually on the input 2
-- The vectors 32 to 47 are for the lines, and 48 is the timer. 231, 239 and 255 are for the interrupts that the controllers send by mistake
+- The vectors 32 to 47 are for the lines, and 48 is the timer. 231, 239 and 255 are for the interrupts that the controllers send by mistake. The other vectors from 32 are ignored and counted: the firmware may have left some interrupts waiting
 
 ### Keyboard (`crates/keyboard`)
 

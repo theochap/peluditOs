@@ -48,7 +48,17 @@ pub(crate) fn read_x2apic(register: LocalRegister) -> u32 {
 }
 
 pub(crate) fn write_x2apic(register: LocalRegister, value: u32) {
-    X2APIC.with_borrow_mut(|registers| registers.insert(register.msr(), value));
+    X2APIC.with_borrow_mut(|registers| {
+        registers.insert(register.msr(), value);
+        // This ends the interrupt with the highest vector.
+        if register == LocalRegister::EndOfInterrupt {
+            let mut in_service = LocalRegister::IN_SERVICE.into_iter().rev();
+            let last = in_service.find(|register| registers[&register.msr()] != 0);
+            if let Some(bits) = last.and_then(|register| registers.get_mut(&register.msr())) {
+                *bits &= !(1 << bits.ilog2());
+            }
+        }
+    });
 }
 
 pub(crate) fn cycles() -> u64 {

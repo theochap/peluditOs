@@ -16,10 +16,19 @@ use crate::{ApicError, cpu};
 pub(crate) enum LocalRegister {
     /// Use [`LocalRegisters::cpu_number`] to read it.
     Id = 0x20,
-    /// The interrupts with a lower priority than this one are ignored.
+    /// The interrupts of this class and of the lower ones have to wait. The class is in the bits 4 to 7: this is the
+    /// vector divided by 16.
     TaskPriority = 0x80,
     EndOfInterrupt = 0xb0,
     SpuriousInterrupt = 0xf0,
+    InService0 = 0x100,
+    InService1 = 0x110,
+    InService2 = 0x120,
+    InService3 = 0x130,
+    InService4 = 0x140,
+    InService5 = 0x150,
+    InService6 = 0x160,
+    InService7 = 0x170,
     Timer = 0x320,
     TimerInitialCount = 0x380,
     TimerCurrentCount = 0x390,
@@ -27,6 +36,18 @@ pub(crate) enum LocalRegister {
 }
 
 impl LocalRegister {
+    /// The interrupts that are being handled, with one bit for each vector.
+    pub(crate) const IN_SERVICE: [Self; 8] = [
+        Self::InService0,
+        Self::InService1,
+        Self::InService2,
+        Self::InService3,
+        Self::InService4,
+        Self::InService5,
+        Self::InService6,
+        Self::InService7,
+    ];
+
     /// The position of the register in the page.
     fn in_memory(self) -> Register {
         Register::new(self as usize)

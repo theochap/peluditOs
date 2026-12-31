@@ -1,4 +1,4 @@
-use core::{ptr::NonNull, time::Duration};
+use core::{ops::Range, ptr::NonNull, time::Duration};
 use std::{boxed::Box, format, vec, vec::Vec};
 
 use pelu_acpi::{IoApicInfo, Madt};
@@ -28,15 +28,26 @@ fn fake_registers() -> Registers {
     struct Page(#[expect(unused)] [u32; Registers::SIZE / 4]);
     let page = Box::leak(Box::new(Page([JUNK; Registers::SIZE / 4])));
     // SAFETY: the memory is never freed.
-    unsafe { Registers::new(NonNull::from_mut(page).cast()) }
+    let registers = unsafe { Registers::new(NonNull::from_mut(page).cast()) };
+    // No interrupt is being handled.
+    for offset in IN_SERVICE.step_by(16) {
+        registers.write(Register::new(offset), 0);
+    }
+    registers
 }
+
+/// The offsets of the registers that contain the interrupts that are being handled.
+const IN_SERVICE: Range<usize> = 0x100..0x180;
 
 /// The registers that were changed, with their offset.
 fn changed(registers: &Registers) -> Vec<(usize, u32)> {
     (0..Registers::SIZE)
         .step_by(4)
         .map(|offset| (offset, registers.read(Register::new(offset))))
-        .filter(|(_, value)| *value != JUNK)
+        .filter(|(offset, value)| {
+            let is_in_service = IN_SERVICE.contains(offset) && offset % 16 == 0;
+            *value != if is_in_service { 0 } else { JUNK }
+        })
         .collect()
 }
 
@@ -50,6 +61,7 @@ fn changed_local(registers: &LocalRegisters) -> Vec<(usize, u32)> {
             registers
                 .into_iter()
                 .map(|(msr, value)| (offset(msr), value))
+                .filter(|(offset, value)| !IN_SERVICE.contains(offset) || *value != 0)
                 .collect()
         }
     }
@@ -61,7 +73,11 @@ fn in_both_modes(test: impl Fn(&'static LocalRegisters)) {
         LocalRegisters::Memory(fake_registers()),
         LocalRegisters::X2Apic,
     ] {
-        X2APIC.take();
+        X2APIC.set(
+            LocalRegister::IN_SERVICE
+                .map(|register| (register.msr(), 0))
+                .into(),
+        );
         test(Box::leak(Box::new(registers)));
     }
 }
@@ -181,7 +197,7 @@ fn test_controller() {
     assert_eq!(writes[..10], PIC_WRITES);
     assert_eq!(writes[10..], PIT_WRITES.repeat(3));
     let mut expected = vec![
-        (0x80, 0),
+        (0x80, 0x10),
         (0xf0, 0x1ff),
         (0x320, 0x1_0030),
         (0x380, 0),
@@ -429,9 +445,56 @@ fn test_enable() {
     in_both_modes(|registers| {
         enable(registers);
         let timer = MASKED | LocalTimer::VECTOR as u32;
-        let expected = [(0x80, 0), (0xf0, ENABLED | 255), (0x320, timer), (0x380, 0)];
+        let expected = [
+            (0x80, 0x10),
+            (0xf0, ENABLED | 255),
+            (0x320, timer),
+            (0x380, 0),
+        ];
         assert_eq!(changed_local(registers), expected);
     });
+}
+
+/// Counts the ends of interrupts that are needed to turn on the APIC.
+#[test]
+fn test_previous_interrupts() {
+    let vectors = |registers: &LocalRegisters| -> Vec<u32> {
+        let has_vector = |vector: &u32| {
+            let register = LocalRegister::IN_SERVICE[*vector as usize / 32];
+            registers.read(register) & 1 << (vector % 32) != 0
+        };
+        (0..256).filter(has_vector).collect()
+    };
+    for previous in [
+        vec![],
+        vec![255],
+        vec![33, 48, 63, 64, 231],
+        (16..256).collect(),
+    ] {
+        X2APIC.set(
+            LocalRegister::IN_SERVICE
+                .map(|register| (register.msr(), 0))
+                .into(),
+        );
+        let registers = &LocalRegisters::X2Apic;
+        for vector in &previous {
+            let register = LocalRegister::IN_SERVICE[*vector as usize / 32];
+            registers.write(register, registers.read(register) | 1 << (vector % 32));
+        }
+        assert_eq!(vectors(registers), previous);
+
+        enable(registers);
+        assert!(vectors(registers).is_empty());
+        // Nothing is written if it isn't needed.
+        let has_ended = changed_local(registers).contains(&(0xb0, 0));
+        assert_eq!(has_ended, !previous.is_empty());
+    }
+
+    // This stops even if the registers never change.
+    let registers = LocalRegisters::Memory(fake_registers());
+    registers.write(LocalRegister::InService3, 1);
+    enable(&registers);
+    assert_eq!(registers.read(LocalRegister::SpuriousInterrupt), 0x1ff);
 }
 
 /// Creates a timer that counts this many times during each countdown.

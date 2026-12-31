@@ -16,7 +16,7 @@ use crate::{
     BackupStack, DefaultHandler, FaultFrame, Handler, Idt, Interrupt, InterruptController,
     InterruptEntry, InterruptHandler, InterruptMutex, Interrupts, InterruptsDisabled, Ist, Line,
     LoadedIdt, Platform, Register, Registers, Segments, Timer, UnavailableLine, UnsupportedPeriod,
-    controller::{check_interrupts, line_entries},
+    controller::{UnexpectedStub, check_interrupts, line_entries, num_unexpected_interrupts},
     cpu::{self, FAKE_INTERRUPT_FLAG},
     faults::*,
     idt::{Entry, FaultStub},
@@ -140,8 +140,9 @@ fn test_idt() {
         .chain(lines)
         .collect();
     assert_eq!(interrupts.len(), 1 + 2 + 16);
+    let unexpected = cpu::stub::<UnexpectedStub<FakeController>> as *const ();
 
-    // All of the faults and of the interrupts have an entry, and there is nothing else.
+    // All of the faults and of the interrupts have their own entry.
     for (vector, entry) in idt.0.iter().enumerate() {
         let has_vector = |other: u8| other as usize == vector;
         let fault = FAULTS.iter().find(|fault| has_vector(fault.vector));
@@ -156,7 +157,12 @@ fn test_idt() {
                 assert_eq!(addr, (interrupt.stub as *const ()).addr() as u64);
                 assert_eq!((segment, ist, flags), (CODE_SELECTOR, 0, 0x8e));
             }
-            (None, None) => assert_eq!(*entry, Entry::EMPTY),
+            // The other vectors of the faults are reserved.
+            (None, None) if vector < 32 => assert_eq!(*entry, Entry::EMPTY),
+            (None, None) => {
+                assert_eq!(addr, unexpected.addr() as u64);
+                assert_eq!((segment, ist, flags), (CODE_SELECTOR, 0, 0x8e));
+            }
             (Some(_), Some(_)) => panic!("the vector {vector} is used twice"),
         }
     }
@@ -691,6 +697,10 @@ impl InterruptController for FakeController {
     fn end(line: Line) {
         add_event(&format!("end {}", line.number()));
     }
+
+    fn end_unexpected() {
+        add_event("end unexpected");
+    }
 }
 
 impl Interrupt for FakeTimer {
@@ -807,6 +817,8 @@ impl InterruptController for OldController {
     }
 
     fn end(_line: Line) {}
+
+    fn end_unexpected() {}
 }
 
 impl Interrupt for OldTimer {
@@ -1040,6 +1052,18 @@ fn test_line_handlers() {
     drop(disabled);
     interrupts.disable(keyboard);
     EVENTS.take();
+}
+
+#[test]
+fn test_unexpected_interrupt() {
+    let stub = cpu::stub::<UnexpectedStub<FakeController>> as *const ();
+    let previous = num_unexpected_interrupts();
+    for i in 1..=3 {
+        // SAFETY: the interrupts don't have an error code.
+        unsafe { run_stub(100, stub, false, 0) };
+        assert_eq!(EVENTS.take(), ["end unexpected"]);
+        assert_eq!(num_unexpected_interrupts(), previous + i);
+    }
 }
 
 #[test]

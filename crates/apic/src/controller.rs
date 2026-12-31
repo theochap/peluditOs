@@ -123,4 +123,8 @@ impl InterruptController for Apic {
     fn end(_line: Line) {
         local::end_of_interrupt();
     }
+
+    fn end_unexpected() {
+        local::end_of_interrupt();
+    }
 }

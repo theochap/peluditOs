@@ -12,7 +12,7 @@ use core::{
 use pelu_graphics::kprintln;
 use pelu_interrupts::{
     InterruptController, InterruptHandler, Interrupts, LoadedIdt, Platform, Timer,
-    wait_for_interrupt,
+    num_unexpected_interrupts, wait_for_interrupt,
 };
 
 /// The time between two interrupts of the timer.
@@ -51,4 +51,8 @@ pub fn self_test() {
         wait_for_interrupt();
     }
     kprintln!("Timer ready, with a period of {TICK:?}!");
+    match num_unexpected_interrupts() {
+        0 => {}
+        number => kprintln!("Ignored {number} unexpected interrupts"),
+    }
 }

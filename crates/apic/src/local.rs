@@ -2,7 +2,7 @@
 
 use core::time::Duration;
 
-use pelu_interrupts::{Interrupt, Timer, UnsupportedPeriod};
+use pelu_interrupts::{FIRST_VECTOR, Interrupt, Timer, UnsupportedPeriod};
 use spin::Once;
 
 use crate::{
@@ -40,12 +40,30 @@ pub(crate) fn enable(registers: &LocalRegisters) {
     // The firmware may have used the timer.
     registers.write(LocalRegister::Timer, MASKED | LocalTimer::VECTOR as u32);
     registers.write(LocalRegister::TimerInitialCount, 0);
-    // Accept all of the interrupts.
-    registers.write(LocalRegister::TaskPriority, 0);
+    // The first vectors are for the faults, so an interrupt can't use them.
+    registers.write(LocalRegister::TaskPriority, FIRST_VECTOR as u32 - 16);
+    end_previous_interrupts(registers);
     registers.write(
         LocalRegister::SpuriousInterrupt,
         ENABLED | SPURIOUS_VECTOR as u32,
     );
+}
+
+/// Ends the interrupts that the firmware was handling when it started the kernel. They would block the other ones.
+///
+/// The ones that are still waiting can't be removed. We will receive them, see
+/// [`InterruptController::end_unexpected`](pelu_interrupts::InterruptController::end_unexpected).
+fn end_previous_interrupts(registers: &LocalRegisters) {
+    // There can't be more than one for each vector.
+    for _ in 0..=u8::MAX {
+        let is_done = LocalRegister::IN_SERVICE
+            .into_iter()
+            .all(|register| registers.read(register) == 0);
+        if is_done {
+            return;
+        }
+        registers.write(LocalRegister::EndOfInterrupt, 0);
+    }
 }
 
 /// The timer of the local APIC.
