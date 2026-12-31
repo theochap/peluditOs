@@ -5,7 +5,11 @@
 
 use core::{fmt, marker::PhantomData, time::Duration};
 
-use crate::{cpu, lock::InterruptsDisabled, platform::Platform};
+use crate::{
+    cpu,
+    lock::{InterruptMutex, InterruptsDisabled},
+    platform::Platform,
+};
 
 /// The first vector that isn't reserved for the faults.
 pub const FIRST_VECTOR: u8 = 32;
@@ -33,7 +37,7 @@ pub trait InterruptHandler<I: Interrupt>: 'static {
 /// Interrupts the CPU regularly.
 pub trait Timer: Interrupt {
     /// The line that the timer is connected to, or `None` if it doesn't use one. It has to use the vector of this line,
-    /// and it replaces its [`LineHandler`].
+    /// which can't be used for something else.
     const LINE: Option<Line> = None;
 
     /// Starts the timer, or changes its period.
@@ -79,7 +83,7 @@ impl Line {
     }
 }
 
-/// The controller can't receive the interrupts of this line.
+/// The controller can't receive the interrupts of this line, or it's already in use.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct UnavailableLine(pub Line);
 
@@ -89,12 +93,12 @@ impl fmt::Display for UnavailableLine {
     }
 }
 
-/// Handles the interrupts of the devices. This is usually implemented for an empty type.
-pub trait LineHandler: 'static {
-    /// Same as [`InterruptHandler::handle`]. This is called for all of the lines, so a line without a driver can't
-    /// cause a fault.
-    fn handle(line: Line);
-}
+/// The function to call for each line, or `None` if the line isn't in use.
+type LineHandlers = [Option<fn()>; Line::COUNT as usize];
+
+/// This is global because the stubs don't have any argument.
+static LINE_HANDLERS: InterruptMutex<LineHandlers> =
+    InterruptMutex::new([None; Line::COUNT as usize]);
 
 /// Sends the interrupts of the devices to the CPU.
 pub trait InterruptController: Sized + 'static {
@@ -191,23 +195,28 @@ impl<C: InterruptController, const LINE: u8> Interrupt for LineInterrupt<C, LINE
     }
 }
 
-/// Calls the [`LineHandler`] `H`.
-struct HandleLine<H>(PhantomData<H>);
+/// Calls the function given to [`Interrupts::enable`].
+struct CallLineHandler;
 
-impl<C: InterruptController, H: LineHandler, const LINE: u8>
-    InterruptHandler<LineInterrupt<C, LINE>> for HandleLine<H>
+impl<C: InterruptController, const LINE: u8> InterruptHandler<LineInterrupt<C, LINE>>
+    for CallLineHandler
 {
     fn handle() {
-        H::handle(const { Line::new(LINE) });
+        // Unlock the handlers before calling this one.
+        let handler = LINE_HANDLERS.lock()[LINE as usize];
+        // An interrupt can still arrive right after the line was disabled.
+        if let Some(handler) = handler {
+            handler();
+        }
     }
 }
 
-/// Creates the entries of all the lines.
-pub(crate) const fn line_entries<C: InterruptController, H: LineHandler>()
--> [InterruptEntry; Line::COUNT as usize] {
+/// Creates the entries of all the lines. They are the same for all of the kernels, see [`LINE_HANDLERS`].
+pub(crate) const fn line_entries<C: InterruptController>() -> [InterruptEntry; Line::COUNT as usize]
+{
     macro_rules! entries {
         ($($line:literal)*) => {
-            [$(InterruptEntry::new::<LineInterrupt<C, $line>, HandleLine<H>>()),*]
+            [$(InterruptEntry::new::<LineInterrupt<C, $line>, CallLineHandler>()),*]
         };
     }
     entries!(0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15)
@@ -284,7 +293,8 @@ pub struct LoadedIdt<C>(pub(crate) PhantomData<fn() -> C>);
 
 /// The interrupts of the devices, sent by the controller `C`.
 pub struct Interrupts<C: InterruptController> {
-    pub controller: C,
+    /// This is private because the lines need a handler, see [`Self::enable`].
+    controller: C,
     pub timer: C::Timer,
 }
 
@@ -317,5 +327,46 @@ impl<C: InterruptController> Interrupts<C> {
         let (controller, timer) = C::new(platform)?;
         disabled.enable();
         Ok(Self { controller, timer })
+    }
+
+    /// Calls a function for each interrupt of a line. This returns an error if the line already has a handler.
+    ///
+    /// The function has the same constraints as [`InterruptHandler::handle`]. It has to handle the device: some of them
+    /// send the same interrupt again until this is done.
+    ///
+    /// The handler can't be forgotten:
+    /// ```compile_fail,E0061
+    /// use pelu_interrupts::{InterruptController, Interrupts, Line};
+    ///
+    /// fn without_handler<C: InterruptController>(interrupts: &mut Interrupts<C>) {
+    ///     let _ = interrupts.enable(Line::KEYBOARD);
+    /// }
+    /// ```
+    /// ```compile_fail,E0616
+    /// use pelu_interrupts::{InterruptController, Interrupts, Line};
+    ///
+    /// fn without_handler<C: InterruptController>(interrupts: &mut Interrupts<C>) {
+    ///     let _ = interrupts.controller.enable(Line::KEYBOARD);
+    /// }
+    /// ```
+    pub fn enable(&mut self, line: Line, handler: fn()) -> Result<(), UnavailableLine> {
+        // The interrupts are disabled until the end of this function, so the handler is always there for the first one.
+        let mut handlers = LINE_HANDLERS.lock();
+        let line_handler = &mut handlers[line.number() as usize];
+        if line_handler.is_some() || <C::Timer as Timer>::LINE == Some(line) {
+            return Err(UnavailableLine(line));
+        }
+        self.controller.enable(line)?;
+        *line_handler = Some(handler);
+        Ok(())
+    }
+
+    /// Stops calling the handler of a line. The line can then be used for something else.
+    pub fn disable(&mut self, line: Line) {
+        let mut handlers = LINE_HANDLERS.lock();
+        // Do nothing if the line isn't in use: it may be the one of the timer.
+        if handlers[line.number() as usize].take().is_some() {
+            self.controller.disable(line);
+        }
     }
 }

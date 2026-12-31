@@ -5,19 +5,16 @@
 //!
 //! [`Apic`] implements the interface of `pelu_interrupts`, so this is all that a kernel needs to use it:
 //! ```no_run
-//! # use pelu_interrupts::{Idt, InterruptHandler, Line, LineHandler, Platform, Timer};
+//! # use pelu_interrupts::{Idt, InterruptHandler, Platform, Timer};
 //! use pelu_apic::Apic;
 //! use pelu_interrupts::Interrupts;
 //!
-//! # struct Handlers;
-//! # impl<T: Timer> InterruptHandler<T> for Handlers {
+//! # struct Tick;
+//! # impl<T: Timer> InterruptHandler<T> for Tick {
 //! #     fn handle() {}
 //! # }
-//! # impl LineHandler for Handlers {
-//! #     fn handle(_line: Line) {}
-//! # }
 //! # fn init(idt: &'static mut Idt, platform: &mut impl Platform) -> Result<(), pelu_apic::ApicError> {
-//! let idt = idt.load_with_interrupts::<Apic, Handlers>();
+//! let idt = idt.load_with_interrupts::<Apic, Tick>();
 //! let interrupts = Interrupts::new(idt, platform)?;
 //! # Ok(())
 //! # }

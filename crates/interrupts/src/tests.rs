@@ -14,8 +14,8 @@ use std::{
 
 use crate::{
     FaultFrame, Handler, Idt, Interrupt, InterruptController, InterruptEntry, InterruptHandler,
-    InterruptMutex, Interrupts, InterruptsDisabled, Ist, Line, LineHandler, LoadedIdt, Platform,
-    Register, Registers, Segments, Timer, UnavailableLine, UnsupportedPeriod,
+    InterruptMutex, Interrupts, InterruptsDisabled, Ist, Line, LoadedIdt, Platform, Register,
+    Registers, Segments, Timer, UnavailableLine, UnsupportedPeriod,
     controller::{check_interrupts, line_entries},
     cpu::{self, FAKE_INTERRUPT_FLAG},
     faults::*,
@@ -596,7 +596,7 @@ fn add_event(event: &str) {
 /// A controller that only stores what is called.
 struct FakeController;
 struct FakeTimer;
-struct FakeHandlers;
+struct Tick;
 
 impl InterruptController for FakeController {
     type Timer = FakeTimer;
@@ -616,10 +616,18 @@ impl InterruptController for FakeController {
     }
 
     fn enable(&mut self, line: Line) -> Result<(), UnavailableLine> {
-        Err(UnavailableLine(line))
+        assert!(!are_interrupts_enabled());
+        add_event(&format!("enable {}", line.number()));
+        // This line doesn't exist.
+        if line == Line::new(2) {
+            return Err(UnavailableLine(line));
+        }
+        Ok(())
     }
 
-    fn disable(&mut self, _line: Line) {}
+    fn disable(&mut self, line: Line) {
+        add_event(&format!("disable {}", line.number()));
+    }
 
     fn end(line: Line) {
         add_event(&format!("end {}", line.number()));
@@ -640,13 +648,7 @@ impl Timer for FakeTimer {
     }
 }
 
-impl LineHandler for FakeHandlers {
-    fn handle(line: Line) {
-        add_event(&format!("line {}", line.number()));
-    }
-}
-
-impl InterruptHandler<FakeTimer> for FakeHandlers {
+impl InterruptHandler<FakeTimer> for Tick {
     fn handle() {
         add_event("tick");
         // Check the state of the CPU, and change the registers. The frame isn't used.
@@ -657,7 +659,7 @@ impl InterruptHandler<FakeTimer> for FakeHandlers {
 
 #[test]
 fn test_interrupt_stub() {
-    let timer = InterruptEntry::new::<FakeTimer, FakeHandlers>();
+    let timer = InterruptEntry::new::<FakeTimer, Tick>();
     assert_eq!(timer.vector, 48);
     // SAFETY: the interrupts don't have an error code.
     unsafe { run_stub(48, timer.stub as *const (), false, 0) };
@@ -673,15 +675,6 @@ fn test_interrupt_stub() {
     // SAFETY: same as above.
     unsafe { run_stub(39, ignored.stub as *const (), false, 0) };
     assert!(EVENTS.take().is_empty());
-
-    let lines = line_entries::<FakeController, FakeHandlers>();
-    assert_eq!(lines.len(), 16);
-    for (i, line) in lines.into_iter().enumerate() {
-        assert_eq!(line.vector, 64 + i as u8);
-        // SAFETY: same as above.
-        unsafe { run_stub(line.vector, line.stub as *const (), false, 0) };
-        assert_eq!(EVENTS.take(), [format!("line {i}"), format!("end {i}")]);
-    }
 }
 
 #[test]
@@ -697,13 +690,13 @@ fn test_line() {
 fn test_set_interrupts() {
     let mut idt = Idt::new::<Stop>(Ist::FAKE);
     let previous = idt.0;
-    idt.set_interrupts::<FakeController, FakeHandlers>();
+    idt.set_interrupts::<FakeController, Tick>();
 
     let changed: Vec<usize> = (0..256).filter(|&i| idt.0[i] != previous[i]).collect();
     let expected: Vec<usize> = [39, 48].into_iter().chain(64..80).chain([255]).collect();
     assert_eq!(changed, expected);
-    let lines = line_entries::<FakeController, FakeHandlers>();
-    let timer = InterruptEntry::new::<FakeTimer, FakeHandlers>();
+    let lines = line_entries::<FakeController>();
+    let timer = InterruptEntry::new::<FakeTimer, Tick>();
     for entry in [timer]
         .iter()
         .chain(FakeController::INTERNAL_INTERRUPTS)
@@ -772,7 +765,9 @@ impl InterruptController for OldController {
         Ok(())
     }
 
-    fn disable(&mut self, _line: Line) {}
+    fn disable(&mut self, line: Line) {
+        add_event(&format!("disable {}", line.number()));
+    }
 
     fn end(_line: Line) {}
 }
@@ -791,18 +786,18 @@ impl Timer for OldTimer {
     }
 }
 
-impl InterruptHandler<OldTimer> for FakeHandlers {
+impl InterruptHandler<OldTimer> for Tick {
     fn handle() {}
 }
 
 #[test]
 fn test_timer_on_a_line() {
     let mut idt = Idt::new::<Stop>(Ist::FAKE);
-    idt.set_interrupts::<OldController, FakeHandlers>();
+    idt.set_interrupts::<OldController, Tick>();
 
     // The handler of the timer replaces the one of the line.
-    let timer = InterruptEntry::new::<OldTimer, FakeHandlers>();
-    let lines = line_entries::<OldController, FakeHandlers>();
+    let timer = InterruptEntry::new::<OldTimer, Tick>();
+    let lines = line_entries::<OldController>();
     for (i, entry) in [timer].iter().chain(&lines[1..]).enumerate() {
         let addr = (entry.stub as *const ()).addr() as u64;
         assert_eq!(decode(idt.0[32 + i]).0, addr);
@@ -940,6 +935,92 @@ fn test_new_interrupts() {
     assert!(!are_interrupts_enabled());
     drop(disabled);
     assert!(are_interrupts_enabled());
+}
+
+/// Simulates an interrupt of this line, and returns what was called.
+fn raise_line<C: InterruptController>(line: u8) -> Vec<String> {
+    let entry = line_entries::<C>()[line as usize];
+    assert_eq!(entry.vector, C::FIRST_LINE_VECTOR + line);
+    // SAFETY: the interrupts don't have an error code.
+    unsafe { run_stub(entry.vector, entry.stub as *const (), false, 0) };
+    EVENTS.take()
+}
+
+#[test]
+fn test_line_handlers() {
+    let _state = INTERRUPTS_STATE.lock().unwrap();
+    let idt = LoadedIdt::<FakeController>(PhantomData);
+    let mut interrupts = Interrupts::new(idt, &mut FakePlatform(true)).ok().unwrap();
+    let [keyboard, missing, last] = [1, 2, 15].map(Line::new);
+
+    // The lines that aren't in use are ignored, but the controller is still told that they were handled.
+    for line in 0..16 {
+        assert_eq!(raise_line::<FakeController>(line), [format!("end {line}")]);
+    }
+
+    assert_eq!(
+        interrupts.enable(keyboard, || add_event("keyboard")),
+        Ok(())
+    );
+    assert_eq!(interrupts.enable(last, || add_event("last")), Ok(()));
+    assert_eq!(EVENTS.take(), ["enable 1", "enable 15"]);
+    assert_eq!(raise_line::<FakeController>(1), ["keyboard", "end 1"]);
+    assert_eq!(raise_line::<FakeController>(15), ["last", "end 15"]);
+    assert_eq!(raise_line::<FakeController>(0), ["end 0"]);
+
+    // The first handler isn't replaced.
+    let result = interrupts.enable(keyboard, || add_event("other"));
+    assert_eq!(result, Err(UnavailableLine(keyboard)));
+    assert!(EVENTS.take().is_empty());
+    assert_eq!(raise_line::<FakeController>(1), ["keyboard", "end 1"]);
+
+    // The handler isn't stored if the controller can't use the line.
+    let result = interrupts.enable(missing, || add_event("missing"));
+    assert_eq!(result, Err(UnavailableLine(missing)));
+    assert_eq!(EVENTS.take(), ["enable 2"]);
+    assert_eq!(raise_line::<FakeController>(2), ["end 2"]);
+
+    // Another handler can use the line after it's disabled.
+    interrupts.disable(keyboard);
+    interrupts.disable(keyboard);
+    assert_eq!(EVENTS.take(), ["disable 1"]);
+    assert_eq!(raise_line::<FakeController>(1), ["end 1"]);
+    // The handlers can use the other lines.
+    fn nested() {
+        assert!(!are_interrupts_enabled());
+        add_event("nested");
+        let idt = LoadedIdt::<FakeController>(PhantomData);
+        let mut interrupts = Interrupts::new(idt, &mut FakePlatform(true)).ok().unwrap();
+        interrupts.disable(Line::new(15));
+    }
+    assert_eq!(interrupts.enable(keyboard, nested), Ok(()));
+    EVENTS.take();
+    set_interrupts_enabled(false);
+    let disabled = InterruptsDisabled::new();
+    assert_eq!(
+        raise_line::<FakeController>(1),
+        ["nested", "disable 15", "end 1"]
+    );
+    drop(disabled);
+    interrupts.disable(keyboard);
+    EVENTS.take();
+}
+
+#[test]
+fn test_line_of_the_timer() {
+    let _state = INTERRUPTS_STATE.lock().unwrap();
+    let idt = LoadedIdt::<OldController>(PhantomData);
+    let mut interrupts = Interrupts::new(idt, &mut FakePlatform(true)).ok().unwrap();
+
+    // The handler would never be called.
+    let result = interrupts.enable(Line::TIMER, || {});
+    assert_eq!(result, Err(UnavailableLine(Line::TIMER)));
+    // This would stop the timer.
+    interrupts.disable(Line::TIMER);
+    assert!(EVENTS.take().is_empty());
+    assert_eq!(interrupts.enable(Line::KEYBOARD, || {}), Ok(()));
+    interrupts.disable(Line::KEYBOARD);
+    assert_eq!(EVENTS.take(), ["disable 1"]);
 }
 
 #[test]

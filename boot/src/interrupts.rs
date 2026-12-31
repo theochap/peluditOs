@@ -1,4 +1,4 @@
-//! The interrupts of the timer and of the devices.
+//! Sets up the interrupts, and handles the ones of the timer. The drivers handle the ones of their devices.
 //!
 //! This works with any [`InterruptController`], which is chosen in [`crate::kmain`].
 #![forbid(unsafe_code)]
@@ -11,11 +11,9 @@ use core::{
 
 use pelu_graphics::kprintln;
 use pelu_interrupts::{
-    InterruptController, InterruptHandler, Interrupts, Line, LineHandler, LoadedIdt, Platform,
-    Timer, wait_for_interrupt,
+    InterruptController, InterruptHandler, Interrupts, LoadedIdt, Platform, Timer,
+    wait_for_interrupt,
 };
-
-use crate::keyboard;
 
 /// The time between two interrupts of the timer.
 const TICK: Duration = Duration::from_millis(10);
@@ -23,22 +21,12 @@ const TICK: Duration = Duration::from_millis(10);
 /// The number of interrupts of the timer.
 static NUM_TICKS: AtomicU64 = AtomicU64::new(0);
 
-/// The handlers of all the interrupts.
-pub struct Handlers;
-
 /// Counts the interrupts of the timer.
-impl<T: Timer> InterruptHandler<T> for Handlers {
+pub struct Tick;
+
+impl<T: Timer> InterruptHandler<T> for Tick {
     fn handle() {
         NUM_TICKS.fetch_add(1, Ordering::Relaxed);
-    }
-}
-
-/// Calls the driver of the device.
-impl LineHandler for Handlers {
-    fn handle(line: Line) {
-        if line == Line::KEYBOARD {
-            keyboard::receive();
-        }
     }
 }
 

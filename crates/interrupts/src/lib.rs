@@ -44,33 +44,26 @@
 //! ```no_run
 //! use core::time::Duration;
 //! use pelu_interrupts::{
-//!     Idt, InterruptController, InterruptHandler, Interrupts, Line, LineHandler, Platform, Timer,
+//!     Idt, InterruptController, InterruptHandler, Interrupts, Line, Platform, Timer,
 //! };
 //!
-//! struct Handlers;
-//!
 //! /// Runs for each tick of the timer.
-//! impl<T: Timer> InterruptHandler<T> for Handlers {
+//! struct Tick;
+//! impl<T: Timer> InterruptHandler<T> for Tick {
 //!     fn handle() {}
 //! }
 //!
-//! /// Runs for each interrupt of a device.
-//! impl LineHandler for Handlers {
-//!     fn handle(line: Line) {
-//!         if line == Line::KEYBOARD {
-//!             // Read the key
-//!         }
-//!     }
-//! }
+//! /// Runs for each interrupt of the keyboard.
+//! fn read_key() {}
 //!
 //! fn init<C: InterruptController>(
 //!     idt: &'static mut Idt,
 //!     platform: &mut impl Platform,
 //! ) -> Result<Interrupts<C>, C::Error> {
-//!     let idt = idt.load_with_interrupts::<C, Handlers>();
+//!     let idt = idt.load_with_interrupts::<C, Tick>();
 //!     let mut interrupts = Interrupts::new(idt, platform)?;
 //!     interrupts.timer.start(Duration::from_millis(10)).expect("unsupported period");
-//!     interrupts.controller.enable(Line::KEYBOARD).expect("no keyboard");
+//!     interrupts.enable(Line::KEYBOARD, read_key).expect("no keyboard");
 //!     Ok(interrupts)
 //! }
 //! ```
@@ -100,7 +93,7 @@ mod tests;
 
 pub use controller::{
     FIRST_VECTOR, Interrupt, InterruptController, InterruptEntry, InterruptHandler, Interrupts,
-    Line, LineHandler, LoadedIdt, Timer, UnavailableLine, UnsupportedPeriod,
+    Line, LoadedIdt, Timer, UnavailableLine, UnsupportedPeriod,
 };
 pub use cpu::{breakpoint, halt, wait_for_interrupt};
 pub use frame::FaultFrame;

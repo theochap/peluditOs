@@ -13,7 +13,7 @@ const MAX_SCANCODES: usize = 256;
 static SCANCODES: InterruptMutex<VecDeque<u8>> = InterruptMutex::new(VecDeque::new());
 
 /// Stores the bytes sent by the keyboard. This is called when there is an interrupt.
-pub fn receive() {
+fn receive() {
     let mut scancodes = SCANCODES.lock();
     // The controller only sends the next interrupt if there is nothing left to read.
     while let Some(scancode) = pelu_keyboard::read_scancode() {
@@ -37,8 +37,7 @@ impl Keyboard {
         pelu_keyboard::init()?;
         SCANCODES.lock().reserve(MAX_SCANCODES);
         interrupts
-            .controller
-            .enable(Line::KEYBOARD)
+            .enable(Line::KEYBOARD, receive)
             .map_err(|_| KeyboardNotFound)?;
         // There was no interrupt for the keys that were pressed before.
         receive();
