@@ -166,8 +166,12 @@ impl Entry {
 }
 
 /// The interrupt descriptor table. It's created and used by [`Idt::load`].
-#[repr(C, align(16))]
+///
+/// It takes exactly one page of memory, so that the kernel can make it read-only after this.
+#[repr(C, align(4096))]
 pub struct Idt(pub(crate) [Entry; 256]);
+
+const _: () = assert!(size_of::<Idt>() == 4096);
 
 impl Idt {
     /// Creates the table, and starts using it.

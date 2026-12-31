@@ -13,9 +13,9 @@ use std::{
 };
 
 use crate::{
-    DefaultHandler, FaultFrame, Handler, Idt, Interrupt, InterruptController, InterruptEntry,
-    InterruptHandler, InterruptMutex, Interrupts, InterruptsDisabled, Ist, Line, LoadedIdt,
-    Platform, Register, Registers, Segments, Timer, UnavailableLine, UnsupportedPeriod,
+    BackupStack, DefaultHandler, FaultFrame, Handler, Idt, Interrupt, InterruptController,
+    InterruptEntry, InterruptHandler, InterruptMutex, Interrupts, InterruptsDisabled, Ist, Line,
+    LoadedIdt, Platform, Register, Registers, Segments, Timer, UnavailableLine, UnsupportedPeriod,
     controller::{check_interrupts, line_entries},
     cpu::{self, FAKE_INTERRUPT_FLAG},
     faults::*,
@@ -131,8 +131,7 @@ fn test_idt_entry() {
 #[test]
 fn test_idt() {
     let idt = Idt::new::<FakeController, Stop, Tick>(Ist::FAKE);
-    assert_eq!((&raw const idt).addr() % 16, 0);
-    assert_eq!(size_of::<Idt>(), 4096);
+    assert_eq!((&raw const idt).addr() % 4096, 0);
 
     let lines = line_entries::<FakeController>();
     let interrupts: Vec<InterruptEntry> = [InterruptEntry::new::<FakeTimer, Tick>()]
@@ -221,6 +220,17 @@ fn test_segments() {
     expected[25] = 104 << 16;
     assert_eq!(tss, expected);
     assert_eq!(offset_of!(Tss, ist), 9 * 4);
+}
+
+#[test]
+fn test_backup_stack() {
+    let stacks = Box::new([const { BackupStack::<8192>::new() }; 2]);
+    let start = (&raw const stacks[0]).addr();
+    assert_eq!(start % 4096, 0);
+    // The stack is right after the guard page, and there is nothing else.
+    assert_eq!(size_of::<BackupStack<8192>>(), 3 * 4096);
+    assert_eq!(stacks[0].guard_page(), start..start + 4096);
+    assert_eq!(stacks[1].guard_page().start, start + 3 * 4096);
 }
 
 #[test]
