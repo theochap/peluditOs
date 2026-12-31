@@ -11,6 +11,8 @@
 //! the direct map. The buddy allocator reserves the zones that contain them, see [`kernel_zones`]. The rest of the last
 //! one is then given to the buddy allocator.
 //!
+//! Each part of the kernel only allows what it needs, see [`kernel_page_flags`]. Nothing is writable and executable.
+//!
 //! The types of the `alloc` crate (`String`, `Vec`, `Box`...) can be used after calling [`init`].
 
 use alloc::{boxed::Box, string::String, vec::Vec};
@@ -34,9 +36,11 @@ use pelu_alloc::{
         memzone::{MemCell, MemZone512, MemZoneExt},
     },
 };
-use pelu_graphics::kprintln;
+use pelu_graphics::{VGA_BUFFER_ADDRESS, kprintln};
 use pelu_interrupts::{InterruptMutex, Registers};
 use pelu_multiboot::MultibootInfo;
+
+use crate::faults;
 
 const GIB: usize = 1 << 30;
 
@@ -96,8 +100,12 @@ const _: () = {
 const PAGE_SIZE: usize = <MemCell as MemZoneExt>::SIZE;
 const LARGE_PAGE_SIZE: usize = <MemZone512 as MemZoneExt>::SIZE;
 
+// The parts of the kernel, defined in `link.ld`. Each of them starts on its own page.
 unsafe extern "C" {
-    /// The end of the kernel, defined in `link.ld`.
+    /// The boot code and its data are before this.
+    static __text_start: u8;
+    static __rodata_start: u8;
+    static __data_start: u8;
     static __kernel_end: u8;
 }
 
@@ -246,6 +254,12 @@ pub unsafe fn init(multiboot_info: usize) -> MultibootInfo<'static> {
         unsafe { address_space.unmap_unowned::<MemZone512>(KERNEL_VMA + phys_addr) }
             .expect("the physical memory wasn't mapped during the boot");
     }
+    protect_kernel(
+        &mut address_space,
+        &mut buddy_allocator,
+        kernel_zones.clone(),
+        info_end,
+    );
 
     *MEMORY.lock() = Some(Memory {
         buddy_allocator,
@@ -262,6 +276,83 @@ pub unsafe fn init(multiboot_info: usize) -> MultibootInfo<'static> {
 /// They contain everything until `used_end`, the end of the memory that is already in use, and the first page tables.
 fn kernel_zones(used_end: usize) -> Range<usize> {
     KERNEL_START..(used_end + BOOTSTRAP_MEMORY).next_multiple_of(LARGE_PAGE_SIZE)
+}
+
+/// Returns what is allowed for a page of the kernel, from its physical address, or `None` if it shouldn't be mapped.
+///
+/// `info_end` is the end of the copy of the multiboot2 information, which is right after the kernel.
+fn kernel_page_flags(phys_addr: usize, info_end: usize) -> Option<PageFlags> {
+    let [text, rodata, data, kernel_end] = [
+        &raw const __text_start,
+        &raw const __rodata_start,
+        &raw const __data_start,
+        &raw const __kernel_end,
+    ]
+    .map(|symbol| symbol as usize - KERNEL_VMA);
+    let virt_addr = KERNEL_VMA + phys_addr;
+
+    if phys_addr < text {
+        // The boot code isn't used anymore. We're still using its stack and its page tables.
+        Some(PageFlags::READ_WRITE)
+    } else if phys_addr < rodata {
+        Some(PageFlags::READ_EXECUTE)
+    } else if phys_addr < data {
+        Some(PageFlags::READ_ONLY)
+    } else if faults::backup_stack_guard().contains(&virt_addr) {
+        None
+    } else if faults::idt_page().contains(&virt_addr) {
+        Some(PageFlags::READ_ONLY)
+    } else if phys_addr < kernel_end {
+        Some(PageFlags::READ_WRITE)
+    } else if phys_addr < info_end {
+        Some(PageFlags::READ_ONLY)
+    } else {
+        None
+    }
+}
+
+/// Only allows what each part of the kernel needs. Until this, all of its memory is writable and executable.
+///
+/// The same memory is also in the direct map, so this has to be done twice.
+fn protect_kernel(
+    address_space: &mut AddressSpace,
+    allocator: &mut BuddyAllocator,
+    kernel_zones: Range<usize>,
+    info_end: usize,
+) {
+    let kernel = |virt_addr| kernel_page_flags(virt_addr - KERNEL_VMA, info_end);
+    let direct_map = |virt_addr| {
+        let phys_addr = virt_addr - DIRECT_MAP.start;
+        if phys_addr >= info_end {
+            // This was given to the buddy allocator, or contains page tables.
+            return Some(PageFlags::READ_WRITE);
+        }
+        // The code is never executed from there.
+        let flags = kernel_page_flags(phys_addr, info_end)?;
+        Some(PageFlags {
+            executable: false,
+            ..flags
+        })
+    };
+    // The VGA buffer is the only thing that we use before the kernel.
+    let before_kernel =
+        |virt_addr| (virt_addr == VGA_BUFFER_ADDRESS as usize).then_some(PageFlags::READ_WRITE);
+
+    let mut result = Ok(());
+    for zone in kernel_zones.step_by(LARGE_PAGE_SIZE) {
+        // SAFETY: the linker puts everything in the right part, and nothing else is used.
+        result = result.and_then(|()| unsafe {
+            address_space.split_unowned(allocator, KERNEL_VMA + zone, kernel)?;
+            address_space.split_unowned(allocator, DIRECT_MAP.start + zone, direct_map)
+        });
+    }
+    for zone in (0..KERNEL_START).step_by(LARGE_PAGE_SIZE) {
+        // SAFETY: same as above.
+        result = result.and_then(|()| unsafe {
+            address_space.split_unowned(allocator, KERNEL_VMA + zone, before_kernel)
+        });
+    }
+    result.expect("cannot protect the memory of the kernel");
 }
 
 /// Copies the multiboot2 information after the kernel, and returns it with the physical address of its end.
@@ -754,14 +845,33 @@ pub fn paging_self_test() {
     assert!(translate(KERNEL_STACK_GUARD.start).is_err());
     free(page);
 
-    // All of the zones of the kernel are mapped. The rest of the physical memory is only in the direct map.
+    // All of the kernel is mapped. The rest of the physical memory is only in the direct map.
     let memory = MEMORY.lock();
     let memory = memory.as_ref().expect("the memory isn't initialized");
-    let kernel_end = memory.kernel_zones.end;
     let address_space = &memory.address_space;
+    let info = memory.info.as_bytes().as_ptr_range();
+    let info_end = info.end as usize - KERNEL_VMA;
     assert_eq!(
-        address_space.translate(KERNEL_VMA + kernel_end - 1),
-        Ok(kernel_end - 1)
+        address_space.translate(info.end as usize - 1),
+        Ok(info_end - 1)
     );
-    assert!(address_space.translate(KERNEL_VMA + kernel_end).is_err());
+    for unused in [
+        info_end.next_multiple_of(PAGE_SIZE),
+        memory.kernel_zones.end,
+    ] {
+        assert!(address_space.translate(KERNEL_VMA + unused).is_err());
+        assert_eq!(
+            address_space.translate(DIRECT_MAP.start + unused),
+            Ok(unused)
+        );
+    }
+
+    // Nothing is mapped below the backup stack.
+    let guard = faults::backup_stack_guard();
+    let phys_addr = guard.start - KERNEL_VMA;
+    for start in [KERNEL_VMA, DIRECT_MAP.start] {
+        assert!(address_space.translate(start + phys_addr).is_err());
+        let stack = phys_addr + PAGE_SIZE;
+        assert_eq!(address_space.translate(start + stack), Ok(stack));
+    }
 }
