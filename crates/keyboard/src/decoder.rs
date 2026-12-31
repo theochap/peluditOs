@@ -2,7 +2,10 @@
 
 use core::mem;
 
-use crate::layout::{Layout, Modifiers};
+use crate::{
+    accent,
+    layout::{Layout, Modifiers},
+};
 
 /// Set in the byte when the key is released.
 const RELEASED: u8 = 1 << 7;
@@ -35,6 +38,8 @@ pub struct Decoder {
     is_alt_gr_pressed: bool,
     is_caps_lock_on: bool,
     is_caps_lock_pressed: bool,
+    /// The accent to add to the next letter.
+    accent: Option<char>,
     /// Whether the last byte was [`EXTENDED`].
     is_extended: bool,
     /// The number of bytes to ignore.
@@ -50,6 +55,7 @@ impl Decoder {
             is_alt_gr_pressed: false,
             is_caps_lock_on: false,
             is_caps_lock_pressed: false,
+            accent: None,
             is_extended: false,
             num_ignored: 0,
         }
@@ -78,11 +84,35 @@ impl Decoder {
                     self.is_caps_lock_on ^= is_pressed && !self.is_caps_lock_pressed;
                     self.is_caps_lock_pressed = is_pressed;
                 }
-                (false, key) if is_pressed => return self.layout.char(key, self.modifiers()),
+                (false, key) if is_pressed => {
+                    let char = self.layout.char(key, self.modifiers())?;
+                    return self.add_accent(char);
+                }
                 (false, _) => {}
             },
         }
         None
+    }
+
+    /// Adds the last accent to a character, or stores the character if it's an accent.
+    ///
+    /// To write an accent alone, type a space or the same accent after it. It's ignored if the next letter can't have
+    /// it.
+    fn add_accent(&mut self, char: char) -> Option<char> {
+        let is_accent = accent::is_accent(char);
+        let Some(accent) = self.accent.take() else {
+            self.accent = is_accent.then_some(char);
+            return (!is_accent).then_some(char);
+        };
+
+        if char == ' ' || char == accent {
+            return Some(accent::alone(accent));
+        }
+        if is_accent {
+            self.accent = Some(char);
+            return Some(accent::alone(accent));
+        }
+        Some(accent::add_to(accent, char).unwrap_or(char))
     }
 
     fn modifiers(&self) -> Modifiers {
@@ -99,7 +129,6 @@ mod tests {
     use std::string::String;
 
     use super::*;
-    use crate::layout::tests::FRENCH;
 
     fn decode(scancodes: &[u8]) -> String {
         decode_with(Layout::US, scancodes)
@@ -170,10 +199,70 @@ mod tests {
     fn test_alt_gr() {
         // The right alt key is pressed, then released.
         let keys = [0x0b, 0xe0, 0x38, 0x0b, 0x8b, 0xe0, 0xb8, 0x0b];
-        assert_eq!(decode_with(FRENCH, &keys), "à@à");
+        assert_eq!(decode_with(Layout::FRENCH, &keys), "à@à");
         assert_eq!(decode(&keys), "000");
         // The left one doesn't change anything.
-        assert_eq!(decode_with(FRENCH, &[0x38, 0x0b, 0xb8, 0x0b]), "àà");
+        assert_eq!(decode_with(Layout::FRENCH, &[0x38, 0x0b, 0xb8, 0x0b]), "àà");
+    }
+
+    #[test]
+    fn test_accent() {
+        let french = |scancodes: &[u8]| decode_with(Layout::FRENCH, scancodes);
+        const CIRCUMFLEX: u8 = 0x1a;
+        const SHIFT: u8 = 0x2a;
+        const E: u8 = 0x12;
+
+        assert_eq!(french(&[CIRCUMFLEX, E, E]), "êe");
+        // The keys are released.
+        assert_eq!(
+            french(&[CIRCUMFLEX, CIRCUMFLEX | RELEASED, E, E | RELEASED, E]),
+            "êe"
+        );
+        // With shift for the letter, for the accent, or for both of them.
+        assert_eq!(french(&[CIRCUMFLEX, SHIFT, E, E]), "ÊE");
+        assert_eq!(french(&[SHIFT, CIRCUMFLEX, SHIFT | RELEASED, E, E]), "ëe");
+        assert_eq!(french(&[SHIFT, CIRCUMFLEX, E, E]), "ËE");
+
+        // The accent alone. The `^` with AltGr isn't added to the next letter.
+        assert_eq!(french(&[CIRCUMFLEX, 0x39, E]), "^e");
+        assert_eq!(french(&[CIRCUMFLEX, CIRCUMFLEX, E]), "^e");
+        assert_eq!(french(&[0xe0, 0x38, 0x0a, 0xe0, 0xb8, E]), "^e");
+        // Two different accents
+        let both = [CIRCUMFLEX, SHIFT, CIRCUMFLEX, SHIFT | RELEASED, E];
+        assert_eq!(french(&both), "^ë");
+
+        // A letter that can't have the accent, and keys without a character
+        assert_eq!(french(&[CIRCUMFLEX, 0x11, E]), "ze");
+        assert_eq!(french(&[CIRCUMFLEX, 0x1c, E]), "\ne");
+        assert_eq!(french(&[CIRCUMFLEX, 0x3b, 0x1d, 0xe0, 0x4b, E]), "ê");
+
+        // There is no accent on the US keyboards.
+        assert_eq!(decode(&[CIRCUMFLEX, E, SHIFT, CIRCUMFLEX, E]), "[e{E");
+    }
+
+    /// Everything that can be typed on the French keyboard.
+    #[test]
+    fn test_french_text() {
+        let alt_gr = |key| [0xe0, 0x38, key, 0xe0, 0xb8];
+        let letters = [
+            0x10, 0x30, 0x2e, 0x20, 0x12, 0x21, 0x22, 0x23, 0x17, 0x24, 0x25, 0x26, 0x27, 0x31,
+            0x18, 0x19, 0x1e, 0x13, 0x1f, 0x14, 0x16, 0x2f, 0x2c, 0x2d, 0x15, 0x11,
+        ];
+        assert_eq!(
+            decode_with(Layout::FRENCH, &letters),
+            "abcdefghijklmnopqrstuvwxyz"
+        );
+        let shift: String = decode_with(Layout::FRENCH, &[&[0x2a], &letters[..]].concat());
+        assert_eq!(shift, "ABCDEFGHIJKLMNOPQRSTUVWXYZ");
+
+        let numbers: [u8; 13] = core::array::from_fn(|i| if i == 0 { 0x29 } else { i as u8 + 1 });
+        assert_eq!(decode_with(Layout::FRENCH, &numbers), "²&é\"'(-è_çà)=");
+        let numbers = numbers.map(alt_gr).concat();
+        assert_eq!(decode_with(Layout::FRENCH, &numbers), "~#{[|`\\^@]}");
+        assert_eq!(
+            decode_with(Layout::FRENCH, &[alt_gr(0x12), alt_gr(0x1b)].concat()),
+            "€¤"
+        );
     }
 
     #[test]
@@ -183,7 +272,7 @@ mod tests {
             0x1e, 0x2c, 0x32, 0x2a, 0x1e, 0x03, 0xaa, 0x3a, 0xba, 0x1e, 0x03,
         ];
         assert_eq!(decode(&keys), "azmA@A2");
-        assert_eq!(decode_with(FRENCH, &keys), "qw,Q2Qé");
+        assert_eq!(decode_with(Layout::FRENCH, &keys), "qw,Q2Qé");
     }
 
     #[test]
@@ -210,6 +299,12 @@ mod tests {
             for second in 0..=255 {
                 let text = decode(&[first, second]);
                 assert!(text.chars().all(|char| char.is_ascii() && char != '\0'));
+                // The accents are never returned as they are in the layout.
+                let text = decode_with(Layout::FRENCH, &[first, second]);
+                assert!(
+                    text.chars()
+                        .all(|char| char != '\0' && !accent::is_accent(char))
+                );
             }
         }
     }

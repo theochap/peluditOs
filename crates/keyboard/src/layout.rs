@@ -11,7 +11,8 @@ const NO_CHAR: char = ' ';
 /// 3. From the key after caps lock. The last one is the key before enter, which is above it on the US keyboards.
 /// 4. From the key after the left shift. The first one doesn't exist on the US keyboards.
 ///
-/// Use a space for the keys that don't have a character.
+/// Use a space for the keys that don't have a character. For the accents that are typed before their letter, use
+/// `\u{302}` (circumflex) or `\u{308}` (diaeresis).
 pub type Rows = [&'static str; 4];
 
 /// The characters of the keys of a keyboard.
@@ -47,6 +48,28 @@ impl Layout {
             ">ZXCVBNM<>?",
         ],
     );
+
+    /// The French layout (AZERTY). Some of its characters aren't in ASCII.
+    pub const FRENCH: Self = Self::new(
+        [
+            "²&é\"'(-è_çà)=",
+            "azertyuiop\u{302}$",
+            "qsdfghjklmù*",
+            "<wxcvbn,;:!",
+        ],
+        [
+            " 1234567890°+",
+            "AZERTYUIOP\u{308}£",
+            "QSDFGHJKLM%µ",
+            ">WXCVBN?./§",
+        ],
+    )
+    .with_alt_gr([
+        "  ~#{[|`\\^@]}",
+        "  €        ¤",
+        "            ",
+        "           ",
+    ]);
 
     /// Creates a layout from the characters without any other key, and the ones with shift.
     pub const fn new(normal: Rows, shift: Rows) -> Self {
@@ -143,34 +166,10 @@ const fn num_chars(text: &str) -> usize {
 }
 
 #[cfg(test)]
-pub(crate) mod tests {
+mod tests {
     use std::panic::catch_unwind;
 
     use super::*;
-
-    /// The French layout has characters that take several bytes, and uses the right alt key.
-    ///
-    /// This is only a test, because the accents that are typed before the letter (`^` and `¨`) aren't supported.
-    pub(crate) const FRENCH: Layout = Layout::new(
-        [
-            "²&é\"'(-è_çà)=",
-            "azertyuiop^$",
-            "qsdfghjklmù*",
-            "<wxcvbn,;:!",
-        ],
-        [
-            " 1234567890°+",
-            "AZERTYUIOP¨£",
-            "QSDFGHJKLM%µ",
-            ">WXCVBN?./§",
-        ],
-    )
-    .with_alt_gr([
-        "  ~#{[|`\\^@]}",
-        "  €        ¤",
-        "            ",
-        "           ",
-    ]);
 
     fn chars(
         layout: Layout,
@@ -211,14 +210,26 @@ pub(crate) mod tests {
         let keys = [
             0x29, 0x02, 0x03, 0x04, 0x0b, 0x10, 0x1a, 0x1b, 0x1e, 0x28, 0x2b, 0x56, 0x2c, 0x35,
         ];
-        assert_eq!(chars(FRENCH, &keys, NORMAL), "²&é\"àa^$qù*<w!");
-        assert_eq!(chars(FRENCH, &keys, SHIFT), "_1230A¨£Q%µ>W§");
+        assert_eq!(
+            chars(Layout::FRENCH, &keys, NORMAL),
+            "²&é\"àa\u{302}$qù*<w!"
+        );
+        assert_eq!(chars(Layout::FRENCH, &keys, SHIFT), "_1230A\u{308}£Q%µ>W§");
         // `É` isn't on the same key as `é`, so caps lock doesn't change it.
-        assert_eq!(chars(FRENCH, &keys, CAPS_LOCK), "²&é\"àA^$Qù*<W!");
-        assert_eq!(chars(FRENCH, &keys, SHIFT_CAPS_LOCK), "_1230a¨£q%µ>w§");
-        assert_eq!(chars(FRENCH, &keys, ALT_GR), "__~#@__¤______");
-        assert_eq!(chars(FRENCH, &[0x12], ALT_GR), "€");
-        assert_eq!(chars(FRENCH, &[0x0f, 0x1c, 0x37, 0x39], ALT_GR), "\t\n* ");
+        assert_eq!(
+            chars(Layout::FRENCH, &keys, CAPS_LOCK),
+            "²&é\"àA\u{302}$Qù*<W!"
+        );
+        assert_eq!(
+            chars(Layout::FRENCH, &keys, SHIFT_CAPS_LOCK),
+            "_1230a\u{308}£q%µ>w§"
+        );
+        assert_eq!(chars(Layout::FRENCH, &keys, ALT_GR), "__~#@__¤______");
+        assert_eq!(chars(Layout::FRENCH, &[0x12], ALT_GR), "€");
+        assert_eq!(
+            chars(Layout::FRENCH, &[0x0f, 0x1c, 0x37, 0x39], ALT_GR),
+            "\t\n* "
+        );
 
         // The right alt key does nothing on the US keyboards.
         assert_eq!(
