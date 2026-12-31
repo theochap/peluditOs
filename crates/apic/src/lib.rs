@@ -3,6 +3,8 @@
 //! There are two parts: each CPU has a local APIC, which contains a timer, and the devices are connected to an I/O
 //! APIC. We only use the first CPU, and the first I/O APIC.
 //!
+//! The local APIC also supports the x2APIC mode, if the firmware turned it on.
+//!
 //! [`Apic`] implements the interface of `pelu_interrupts`, so this is all that a kernel needs to use it:
 //! ```no_run
 //! # use pelu_interrupts::{Idt, InterruptHandler, Ist, Platform, faults::FaultHandlers};
@@ -36,6 +38,7 @@ mod local;
 mod pic;
 mod pit;
 mod port;
+mod registers;
 
 #[cfg(test)]
 mod tests;

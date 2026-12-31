@@ -6,7 +6,7 @@ use core::arch::{
     x86_64::{__cpuid, _rdtsc, CpuidResult},
 };
 
-use crate::port::Port;
+use crate::{port::Port, registers::LocalRegister};
 
 /// Returns information about the CPU, or `None` if it doesn't know this leaf.
 pub(crate) fn cpuid(leaf: u32) -> Option<CpuidResult> {
@@ -15,21 +15,50 @@ pub(crate) fn cpuid(leaf: u32) -> Option<CpuidResult> {
     (leaf <= last_leaf).then(|| __cpuid(leaf))
 }
 
-/// Returns the register that contains the address of the local APIC. The CPU needs to have one.
-pub(crate) fn apic_base() -> u64 {
-    const APIC_BASE: u32 = 0x1b;
+/// Reads a register of the CPU (an MSR).
+///
+/// # Safety
+/// The CPU needs to have this register, and reading it can't have an effect on the memory.
+unsafe fn read_msr(number: u32) -> u64 {
     let (low, high): (u32, u32);
-    // SAFETY: all of the CPUs with a local APIC have this register, and reading it doesn't change anything.
+    // SAFETY: guaranteed by the caller.
     unsafe {
         asm!(
             "rdmsr",
-            in("ecx") APIC_BASE,
+            in("ecx") number,
             out("eax") low,
             out("edx") high,
             options(nomem, nostack, preserves_flags),
         )
     };
     (high as u64) << 32 | low as u64
+}
+
+/// Returns the register that contains the address and the mode of the local APIC. The CPU needs to have one.
+pub(crate) fn apic_base() -> u64 {
+    const APIC_BASE: u32 = 0x1b;
+    // SAFETY: all of the CPUs with a local APIC have this register, and reading it doesn't change anything.
+    unsafe { read_msr(APIC_BASE) }
+}
+
+/// Reads a register of the local APIC. This causes a fault if it isn't in the x2APIC mode.
+pub(crate) fn read_x2apic(register: LocalRegister) -> u32 {
+    // SAFETY: the local APIC can't access the memory. At worst, this causes a fault.
+    unsafe { read_msr(register.msr()) as u32 }
+}
+
+/// Writes to a register of the local APIC. This causes a fault if it isn't in the x2APIC mode.
+pub(crate) fn write_x2apic(register: LocalRegister, value: u32) {
+    // SAFETY: same as above. The last 32 bits are only used to send interrupts to other CPUs, so they have to be 0.
+    unsafe {
+        asm!(
+            "wrmsr",
+            in("ecx") register.msr(),
+            in("eax") value,
+            in("edx") 0,
+            options(nostack, preserves_flags),
+        )
+    };
 }
 
 /// The number of cycles since the CPU started. The speed depends on the CPU, but it's always between 0.5 and 10GHz.

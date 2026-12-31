@@ -2,37 +2,22 @@
 
 use core::time::Duration;
 
-use pelu_interrupts::{Interrupt, Register, Registers, Timer, UnsupportedPeriod};
+use pelu_interrupts::{Interrupt, Timer, UnsupportedPeriod};
 use spin::Once;
 
 use crate::{
     crystal,
     pit::{self, Countdown},
+    registers::{LocalRegister, LocalRegisters},
 };
 
-/// The registers of the local APIC. See the volume 2 of the AMD64 manual, "Advanced Programmable Interrupt Controller".
-pub(crate) mod register {
-    use super::Register;
-
-    /// The number of the CPU, in the last 8 bits.
-    pub(crate) const ID: Register = Register::new(0x20);
-    /// The interrupts with a lower priority than this one are ignored.
-    pub(crate) const TASK_PRIORITY: Register = Register::new(0x80);
-    pub(crate) const END_OF_INTERRUPT: Register = Register::new(0xb0);
-    pub(crate) const SPURIOUS_INTERRUPT: Register = Register::new(0xf0);
-    pub(crate) const TIMER: Register = Register::new(0x320);
-    pub(crate) const TIMER_INITIAL_COUNT: Register = Register::new(0x380);
-    pub(crate) const TIMER_CURRENT_COUNT: Register = Register::new(0x390);
-    pub(crate) const TIMER_DIVIDE: Register = Register::new(0x3e0);
-}
-
-/// Set in [`register::SPURIOUS_INTERRUPT`] to turn on the local APIC.
+/// Set in [`LocalRegister::SpuriousInterrupt`] to turn on the local APIC.
 pub(crate) const ENABLED: u32 = 1 << 8;
-/// Set in [`register::TIMER`] to disable its interrupt.
+/// Set in [`LocalRegister::Timer`] to disable its interrupt.
 pub(crate) const MASKED: u32 = 1 << 16;
-/// Set in [`register::TIMER`] to start again after each interrupt.
+/// Set in [`LocalRegister::Timer`] to start again after each interrupt.
 pub(crate) const PERIODIC: u32 = 1 << 17;
-/// The value of [`register::TIMER_DIVIDE`] to count [`DIVISOR`] times slower than the clock.
+/// The value of [`LocalRegister::TimerDivide`] to count [`DIVISOR`] times slower than the clock.
 pub(crate) const DIVIDE_BY_16: u32 = 0b0011;
 /// The count has 32 bits, so this is needed for the periods of several seconds.
 const DIVISOR: u64 = 16;
@@ -40,47 +25,40 @@ const DIVISOR: u64 = 16;
 /// Sent by the local APIC when an interrupt disappears before the CPU handles it. We don't have to answer.
 pub(crate) const SPURIOUS_VECTOR: u8 = 255;
 
-/// The registers of the local APIC. They are at the same address for all of the CPUs, but each one accesses its own.
-///
 /// This is global because the handlers don't have any argument.
-pub(crate) static REGISTERS: Once<Registers> = Once::new();
+pub(crate) static REGISTERS: Once<LocalRegisters> = Once::new();
 
 /// Tells the local APIC that the current interrupt was handled. It also tells the I/O APIC, if it's needed.
 pub(crate) fn end_of_interrupt() {
     if let Some(registers) = REGISTERS.get() {
-        registers.write(register::END_OF_INTERRUPT, 0);
+        registers.write(LocalRegister::EndOfInterrupt, 0);
     }
 }
 
-/// Returns the number of the current CPU, which the I/O APIC uses to send its interrupts.
-pub(crate) fn cpu_number(registers: &Registers) -> u8 {
-    (registers.read(register::ID) >> 24) as u8
-}
-
 /// Turns on the local APIC, without its timer.
-pub(crate) fn enable(registers: &Registers) {
+pub(crate) fn enable(registers: &LocalRegisters) {
     // The firmware may have used the timer.
-    registers.write(register::TIMER, MASKED | LocalTimer::VECTOR as u32);
-    registers.write(register::TIMER_INITIAL_COUNT, 0);
+    registers.write(LocalRegister::Timer, MASKED | LocalTimer::VECTOR as u32);
+    registers.write(LocalRegister::TimerInitialCount, 0);
     // Accept all of the interrupts.
-    registers.write(register::TASK_PRIORITY, 0);
+    registers.write(LocalRegister::TaskPriority, 0);
     registers.write(
-        register::SPURIOUS_INTERRUPT,
+        LocalRegister::SpuriousInterrupt,
         ENABLED | SPURIOUS_VECTOR as u32,
     );
 }
 
 /// The timer of the local APIC.
 pub struct LocalTimer {
-    registers: &'static Registers,
+    registers: &'static LocalRegisters,
     /// The number of times that it counts per second.
     frequency: u64,
 }
 
 impl LocalTimer {
     /// Finds the speed of the timer, which depends on the computer. Returns `None` if this isn't possible.
-    pub(crate) fn new(registers: &'static Registers) -> Option<Self> {
-        registers.write(register::TIMER_DIVIDE, DIVIDE_BY_16);
+    pub(crate) fn new(registers: &'static LocalRegisters) -> Option<Self> {
+        registers.write(LocalRegister::TimerDivide, DIVIDE_BY_16);
 
         // The estimate is less precise than the PIT, but some computers don't have a PIT.
         let frequency = crystal::reported_frequency()
@@ -94,7 +72,7 @@ impl LocalTimer {
     }
 
     /// Compares the timer with the PIT. Returns `None` if one of them doesn't work.
-    fn measure_frequency(registers: &Registers) -> Option<u64> {
+    fn measure_frequency(registers: &LocalRegisters) -> Option<u64> {
         /// About 10ms.
         const PIT_COUNT: u16 = (pit::FREQUENCY / 100) as u16;
 
@@ -103,10 +81,10 @@ impl LocalTimer {
         let mut fewest = u32::MAX;
         for _ in 0..3 {
             let countdown = Countdown::new(PIT_COUNT);
-            registers.write(register::TIMER_INITIAL_COUNT, u32::MAX);
+            registers.write(LocalRegister::TimerInitialCount, u32::MAX);
             let result = countdown.run();
-            let remaining = registers.read(register::TIMER_CURRENT_COUNT);
-            registers.write(register::TIMER_INITIAL_COUNT, 0);
+            let remaining = registers.read(LocalRegister::TimerCurrentCount);
+            registers.write(LocalRegister::TimerInitialCount, 0);
             result?;
             fewest = fewest.min(u32::MAX - remaining);
         }
@@ -136,9 +114,10 @@ impl Timer for LocalTimer {
     fn start(&mut self, period: Duration) -> Result<(), UnsupportedPeriod> {
         let count = self.count(period).ok_or(UnsupportedPeriod(period))?;
         self.registers
-            .write(register::TIMER, PERIODIC | Self::VECTOR as u32);
+            .write(LocalRegister::Timer, PERIODIC | Self::VECTOR as u32);
         // It starts after this.
-        self.registers.write(register::TIMER_INITIAL_COUNT, count);
+        self.registers
+            .write(LocalRegister::TimerInitialCount, count);
         Ok(())
     }
 }

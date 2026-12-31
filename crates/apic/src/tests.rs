@@ -9,13 +9,14 @@ use pelu_interrupts::{
 
 use crate::{
     Apic, ApicError, LocalTimer,
-    controller::registers_addr,
-    cpu::{APIC_BASE, CPUID, CYCLES_PER_COUNT, ON_PIT_DONE, WRITES, cycles},
+    controller::io_apic_destination,
+    cpu::{APIC_BASE, CPUID, CYCLES_PER_COUNT, ON_PIT_DONE, WRITES, X2APIC, cycles},
     crystal::{estimated_frequency, reported_frequency},
     io::{self, IoApic, IoRegisters},
-    local::{DIVIDE_BY_16, ENABLED, MASKED, PERIODIC, cpu_number, enable, register},
+    local::{DIVIDE_BY_16, ENABLED, MASKED, PERIODIC, enable},
     pit::{Countdown, MAX_CYCLES, MIN_CYCLES_PER_COUNT},
     port::Port,
+    registers::{LocalRegister, LocalRegisters},
 };
 
 const JUNK: u32 = 0xdead_beef;
@@ -39,16 +40,42 @@ fn changed(registers: &Registers) -> Vec<(usize, u32)> {
         .collect()
 }
 
+/// Same as [`changed`], for the registers of the local APIC in any mode. The offsets are always the ones in the memory.
+fn changed_local(registers: &LocalRegisters) -> Vec<(usize, u32)> {
+    match registers {
+        LocalRegisters::Memory(registers) => changed(registers),
+        LocalRegisters::X2Apic => {
+            let registers = X2APIC.with_borrow(|registers| registers.clone());
+            let offset = |msr| (msr - 0x800) as usize * 16;
+            registers
+                .into_iter()
+                .map(|(msr, value)| (offset(msr), value))
+                .collect()
+        }
+    }
+}
+
+/// Runs a test in both modes, with registers that weren't used yet.
+fn in_both_modes(test: impl Fn(&'static LocalRegisters)) {
+    for registers in [
+        LocalRegisters::Memory(fake_registers()),
+        LocalRegisters::X2Apic,
+    ] {
+        X2APIC.take();
+        test(Box::leak(Box::new(registers)));
+    }
+}
+
 /// Simulates a timer that counts this many times during each countdown of the PIT.
-fn set_elapsed(registers: &'static Registers, elapsed: impl IntoIterator<Item = u32>) {
+fn set_elapsed(registers: &'static LocalRegisters, elapsed: impl IntoIterator<Item = u32>) {
     let mut elapsed: Vec<u32> = elapsed.into_iter().collect();
     elapsed.reverse();
     ON_PIT_DONE.set(Box::new(move || {
         // It has to be started before the countdown, without any interrupt.
-        assert_eq!(registers.read(register::TIMER_INITIAL_COUNT), u32::MAX);
-        assert_ne!(registers.read(register::TIMER) & MASKED, 0);
+        assert_eq!(registers.read(LocalRegister::TimerInitialCount), u32::MAX);
+        assert_ne!(registers.read(LocalRegister::Timer) & MASKED, 0);
         let elapsed = elapsed.pop().expect("measured too many times");
-        registers.write(register::TIMER_CURRENT_COUNT, u32::MAX - elapsed);
+        registers.write(LocalRegister::TimerCurrentCount, u32::MAX - elapsed);
     }));
 }
 
@@ -97,13 +124,13 @@ impl Platform for FakePlatform {
     }
 }
 
-/// Returns fake registers, and a reference to the same memory.
-fn shared_registers() -> (Registers, &'static Registers) {
+/// Returns two values that use the same fake registers.
+fn shared_registers() -> (Registers, Registers) {
     let registers = fake_registers();
     #[expect(unsafe_code)]
     // SAFETY: the memory is never freed.
     let copy = unsafe { core::ptr::read(&registers) };
-    (registers, Box::leak(Box::new(copy)))
+    (registers, copy)
 }
 
 /// There is only one test for this, because the registers are global.
@@ -121,9 +148,6 @@ fn test_controller() {
         assert_eq!(error, Some(ApicError::NotFound));
     }
     CPUID.set(vec![(1, [0, 0, 0, 1 << 9])]);
-    APIC_BASE.set(0xfee0_0d00);
-    let error = Apic::new(&mut platform).err();
-    assert_eq!(error, Some(ApicError::X2ApicMode));
 
     // There is no table, it's another table, or it doesn't contain an I/O APIC.
     APIC_BASE.set(0x12_3456_7900);
@@ -146,6 +170,7 @@ fn test_controller() {
     APIC_BASE.set(0xfee0_0900);
     platform.requests.clear();
     let (registers, local) = shared_registers();
+    let local: &LocalRegisters = Box::leak(Box::new(LocalRegisters::Memory(local)));
     let (io_registers, io) = shared_registers();
     set_elapsed(local, [625_000; 3]);
     platform.registers = vec![io_registers, registers];
@@ -163,22 +188,22 @@ fn test_controller() {
         (0x390, u32::MAX - 625_000),
         (0x3e0, 3),
     ];
-    assert_eq!(changed(local), expected);
+    assert_eq!(changed_local(local), expected);
     // Only the last write is visible.
-    assert_eq!(changed(io)[1], (0x10, 0x1_0000));
+    assert_eq!(changed(&io)[1], (0x10, 0x1_0000));
 
     expected.insert(1, (0xb0, 0));
     for end in [LocalTimer::end, || Apic::end(Line::KEYBOARD)] {
-        local.write(register::END_OF_INTERRUPT, JUNK);
+        local.write(LocalRegister::EndOfInterrupt, JUNK);
         end();
-        assert_eq!(changed(local), expected);
+        assert_eq!(changed_local(local), expected);
     }
 
     // The keyboard is connected to the input 1.
     assert_eq!(apic.enable(Line::KEYBOARD), Ok(()));
-    assert_eq!(changed(io), [(0, 0x12), (0x10, 33)]);
+    assert_eq!(changed(&io), [(0, 0x12), (0x10, 33)]);
     apic.disable(Line::KEYBOARD);
-    assert_eq!(changed(io), [(0, 0x12), (0x10, 0x1_0000)]);
+    assert_eq!(changed(&io), [(0, 0x12), (0x10, 0x1_0000)]);
     let unused = Line::new(2);
     assert_eq!(apic.enable(unused), Err(UnavailableLine(unused)));
 
@@ -319,53 +344,126 @@ fn test_io_apic_lines() {
 fn test_io_registers() {
     let (mut registers, copy) = shared_registers();
     IoRegisters::write(&mut registers, 0x12, 0x1234);
-    assert_eq!(changed(copy), [(0, 0x12), (0x10, 0x1234)]);
+    assert_eq!(changed(&copy), [(0, 0x12), (0x10, 0x1234)]);
     assert_eq!(IoRegisters::read(&mut registers, 1), 0x1234);
-    assert_eq!(changed(copy), [(0, 1), (0x10, 0x1234)]);
+    assert_eq!(changed(&copy), [(0, 1), (0x10, 0x1234)]);
+}
+
+#[test]
+fn test_local_registers() {
+    let mut platform = FakePlatform {
+        registers: vec![],
+        requests: vec![],
+        madt: None,
+    };
+    let mut new = |apic_base| LocalRegisters::new(apic_base, &mut platform).map(|_| ());
+
+    // The registers aren't in the memory in the x2APIC mode.
+    assert_eq!(new(0xfee0_0d00), Ok(()));
+    assert_eq!(new(0xfee0_0900), Err(ApicError::NotMapped(0xfee0_0000)));
+    // The other bits are reserved.
+    let addr = 0x000f_ffff_ffff_f000;
+    assert_eq!(new(!(1 << 10)), Err(ApicError::NotMapped(addr)));
+    assert_eq!(platform.requests, [0xfee0_0000, addr]);
+
+    let (registers, copy) = shared_registers();
+    platform.registers = vec![registers];
+    let registers = LocalRegisters::new(0x12_3456_7900, &mut platform)
+        .ok()
+        .unwrap();
+    assert_eq!(platform.requests[2], 0x12_3456_7000);
+    registers.write(LocalRegister::Timer, 7);
+    assert_eq!(changed(&copy), [(0x320, 7)]);
+}
+
+#[test]
+fn test_access() {
+    // The numbers from the manual, for both modes.
+    let all = [
+        (LocalRegister::Id, 0x20, 0x802),
+        (LocalRegister::TaskPriority, 0x80, 0x808),
+        (LocalRegister::EndOfInterrupt, 0xb0, 0x80b),
+        (LocalRegister::SpuriousInterrupt, 0xf0, 0x80f),
+        (LocalRegister::Timer, 0x320, 0x832),
+        (LocalRegister::TimerInitialCount, 0x380, 0x838),
+        (LocalRegister::TimerCurrentCount, 0x390, 0x839),
+        (LocalRegister::TimerDivide, 0x3e0, 0x83e),
+    ];
+    for (register, _, msr) in all {
+        assert_eq!(register.msr(), msr);
+    }
+    in_both_modes(|registers| {
+        for (i, (register, _, _)) in all.into_iter().enumerate() {
+            registers.write(register, 100 + i as u32);
+            assert_eq!(registers.read(register), 100 + i as u32);
+        }
+        let expected = (100..)
+            .zip(all)
+            .map(|(value, (_, offset, _))| (offset, value));
+        assert!(changed_local(registers).into_iter().eq(expected));
+    });
 }
 
 #[test]
 fn test_cpu_number() {
-    let registers = fake_registers();
-    assert_eq!(cpu_number(&registers), 0xde);
-}
+    in_both_modes(|registers| {
+        registers.write(LocalRegister::Id, 0x1234_5678);
+        let expected = match registers {
+            LocalRegisters::Memory(_) => 0x12,
+            LocalRegisters::X2Apic => 0x1234_5678,
+        };
+        assert_eq!(registers.cpu_number(), expected);
+    });
 
-#[test]
-fn test_registers_addr() {
-    assert_eq!(registers_addr(0xfee0_0900), Ok(0xfee0_0000));
-    assert_eq!(registers_addr(0xfee0_0800), Ok(0xfee0_0000));
-    // The other bits are reserved.
-    let addr = 0x000f_ffff_ffff_f000_usize;
-    assert_eq!(registers_addr(!(1 << 10)), Ok(addr));
-    assert_eq!(registers_addr(0xfee0_0c00), Err(ApicError::X2ApicMode));
+    for number in [0, 1, 254] {
+        assert_eq!(io_apic_destination(number), Ok(number as u8));
+    }
+    for number in [255, 256, u32::MAX] {
+        let error = ApicError::UnsupportedCpu(number);
+        assert_eq!(io_apic_destination(number), Err(error));
+    }
 }
 
 #[test]
 fn test_enable() {
-    let registers = fake_registers();
-    enable(&registers);
-    let timer = MASKED | LocalTimer::VECTOR as u32;
-    let expected = [(0x80, 0), (0xf0, ENABLED | 255), (0x320, timer), (0x380, 0)];
-    assert_eq!(changed(&registers), expected);
+    in_both_modes(|registers| {
+        enable(registers);
+        let timer = MASKED | LocalTimer::VECTOR as u32;
+        let expected = [(0x80, 0), (0xf0, ENABLED | 255), (0x320, timer), (0x380, 0)];
+        assert_eq!(changed_local(registers), expected);
+    });
 }
 
 /// Creates a timer that counts this many times during each countdown.
-fn new_timer(elapsed: impl IntoIterator<Item = u32>) -> (Option<LocalTimer>, &'static Registers) {
-    let registers = Box::leak(Box::new(fake_registers()));
+fn new_timer(
+    elapsed: impl IntoIterator<Item = u32>,
+) -> (Option<LocalTimer>, &'static LocalRegisters) {
+    let registers = Box::leak(Box::new(LocalRegisters::Memory(fake_registers())));
+    (new_timer_with(registers, elapsed), registers)
+}
+
+fn new_timer_with(
+    registers: &'static LocalRegisters,
+    elapsed: impl IntoIterator<Item = u32>,
+) -> Option<LocalTimer> {
     enable(registers);
     set_elapsed(registers, elapsed);
-    (LocalTimer::new(registers), registers)
+    LocalTimer::new(registers)
 }
 
 #[test]
 fn test_timer() {
+    in_both_modes(check_timer);
+}
+
+fn check_timer(registers: &'static LocalRegisters) {
     // The slowest measures are wrong.
-    let (timer, registers) = new_timer([700_000, 625_000, 625_010]);
+    let timer = new_timer_with(registers, [700_000, 625_000, 625_010]);
     let mut timer = timer.unwrap();
-    assert_eq!(registers.read(register::TIMER_DIVIDE), DIVIDE_BY_16);
-    assert_eq!(registers.read(register::TIMER_INITIAL_COUNT), 0);
+    assert_eq!(registers.read(LocalRegister::TimerDivide), DIVIDE_BY_16);
+    assert_eq!(registers.read(LocalRegister::TimerInitialCount), 0);
     let masked = MASKED | LocalTimer::VECTOR as u32;
-    assert_eq!(registers.read(register::TIMER), masked);
+    assert_eq!(registers.read(LocalRegister::Timer), masked);
 
     // The PIT counted 11931 times, which is slightly less than 10ms.
     let frequency = 625_000 * 1_193_182 / 11_931_u64;
@@ -377,13 +475,16 @@ fn test_timer() {
         (Duration::from_secs(60), frequency * 60),
     ] {
         assert_eq!(timer.start(period), Ok(()));
-        assert_eq!(registers.read(register::TIMER_INITIAL_COUNT) as u64, count);
+        assert_eq!(
+            registers.read(LocalRegister::TimerInitialCount) as u64,
+            count
+        );
         let periodic = PERIODIC | LocalTimer::VECTOR as u32;
-        assert_eq!(registers.read(register::TIMER), periodic);
+        assert_eq!(registers.read(LocalRegister::Timer), periodic);
     }
 
     // The timer isn't changed if there is an error.
-    let previous = changed(registers);
+    let previous = changed_local(registers);
     for period in [
         Duration::ZERO,
         Duration::from_nanos(15),
@@ -392,7 +493,7 @@ fn test_timer() {
     ] {
         assert_eq!(timer.start(period), Err(UnsupportedPeriod(period)));
     }
-    assert_eq!(changed(registers), previous);
+    assert_eq!(changed_local(registers), previous);
 }
 
 #[test]
@@ -472,16 +573,16 @@ fn test_crystal() {
 #[test]
 fn test_timer_with_crystal() {
     let second = Duration::from_secs(1);
-    let count = |timer: Option<LocalTimer>, registers: &Registers| {
+    let count = |timer: Option<LocalTimer>, registers: &LocalRegisters| {
         timer.unwrap().start(second).unwrap();
-        registers.read(register::TIMER_INITIAL_COUNT)
+        registers.read(LocalRegister::TimerInitialCount)
     };
 
     // The PIT isn't used if the CPU reports the speed.
     CPUID.set(intel([2, 188, 38_400_000, 0], [3600, 5000, 100, 0]));
     let (timer, registers) = new_timer([]);
     assert!(WRITES.take().is_empty());
-    assert_eq!(registers.read(register::TIMER_DIVIDE), DIVIDE_BY_16);
+    assert_eq!(registers.read(LocalRegister::TimerDivide), DIVIDE_BY_16);
     assert_eq!(count(timer, registers), 2_400_000);
 
     // The PIT is more precise than the estimate.
@@ -493,7 +594,7 @@ fn test_timer_with_crystal() {
     // The estimate is used if the PIT doesn't work.
     CYCLES_PER_COUNT.set(None);
     let (timer, registers) = new_timer([]);
-    assert_eq!(registers.read(register::TIMER_INITIAL_COUNT), 0);
+    assert_eq!(registers.read(LocalRegister::TimerInitialCount), 0);
     assert_eq!(count(timer, registers), 1_500_000);
 }
 
@@ -535,11 +636,11 @@ fn test_missing_pit() {
     // The timer doesn't use this measure.
     let (timer, registers) = new_timer([1]);
     assert!(timer.is_none());
-    assert_eq!(registers.read(register::TIMER_INITIAL_COUNT), 0);
+    assert_eq!(registers.read(LocalRegister::TimerInitialCount), 0);
     CPUID.set(core_i7_7700());
     let (timer, registers) = new_timer([1]);
     assert_eq!(timer.unwrap().start(Duration::from_secs(1)), Ok(()));
-    let count = registers.read(register::TIMER_INITIAL_COUNT);
+    let count = registers.read(LocalRegister::TimerInitialCount);
     assert_eq!(count, 1_500_000);
 }
 

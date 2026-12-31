@@ -12,14 +12,15 @@ use crate::{
     io::{self, IoApic},
     local::{self, LocalTimer, REGISTERS, SPURIOUS_VECTOR},
     pic::{self, FALSE_INTERRUPTS},
+    registers::LocalRegisters,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ApicError {
     /// The CPU doesn't have a local APIC, or the firmware turned it off.
     NotFound,
-    /// The firmware turned on the x2APIC mode, which doesn't use the same registers.
-    X2ApicMode,
+    /// The I/O APIC can't send interrupts to a CPU with this number, because it only has 8 bits.
+    UnsupportedCpu(u32),
     /// The ACPI tables don't contain an I/O APIC, or there are no tables.
     NoIoApic,
     /// The kernel can't map the registers, which are at this physical address.
@@ -34,7 +35,9 @@ impl fmt::Display for ApicError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::NotFound => write!(f, "this computer doesn't have a local APIC"),
-            Self::X2ApicMode => write!(f, "the x2APIC mode isn't supported"),
+            Self::UnsupportedCpu(number) => {
+                write!(f, "the I/O APIC can't send interrupts to the CPU {number}")
+            }
             Self::NoIoApic => write!(f, "cannot find an I/O APIC in the ACPI tables"),
             Self::NotMapped(phys_addr) => {
                 write!(f, "cannot map the registers of the APIC at {phys_addr:#x}")
@@ -45,16 +48,14 @@ impl fmt::Display for ApicError {
     }
 }
 
-/// Returns the physical address of the registers of the local APIC, from the value of [`cpu::apic_base`].
-pub(crate) fn registers_addr(apic_base: u64) -> Result<usize, ApicError> {
-    const X2APIC_MODE: u64 = 1 << 10;
-    /// Bits 12 to 51.
-    const ADDR_MASK: u64 = 0x000f_ffff_ffff_f000;
-
-    if apic_base & X2APIC_MODE != 0 {
-        return Err(ApicError::X2ApicMode);
-    }
-    Ok((apic_base & ADDR_MASK) as usize)
+/// Returns the number of a CPU in the format of the I/O APIC, which is still limited to 8 bits in the x2APIC mode.
+pub(crate) fn io_apic_destination(cpu_number: u32) -> Result<u8, ApicError> {
+    /// Sends the interrupts to all of the CPUs.
+    const BROADCAST: u8 = 255;
+    u8::try_from(cpu_number)
+        .ok()
+        .filter(|number| *number != BROADCAST)
+        .ok_or(ApicError::UnsupportedCpu(cpu_number))
 }
 
 /// The interrupt controller of the x86-64 computers. It sends all of the interrupts to the CPU that created it.
@@ -82,7 +83,6 @@ impl InterruptController for Apic {
         if cpu::cpuid(1).is_none_or(|features| features.edx & HAS_APIC == 0) {
             return Err(ApicError::NotFound);
         }
-        let local_addr = registers_addr(cpu::apic_base())?;
         let madt = platform
             .acpi_table(Madt::SIGNATURE)
             .and_then(Madt::new)
@@ -92,21 +92,20 @@ impl InterruptController for Apic {
         let mut is_new = false;
         let registers = REGISTERS.try_call_once(|| {
             is_new = true;
-            // SAFETY: the CPU has a local APIC, and its registers are at this address. They are only used by this
-            // crate, and the local APIC can't access the memory.
-            unsafe { platform.map_registers(local_addr) }.ok_or(ApicError::NotMapped(local_addr))
+            LocalRegisters::new(cpu::apic_base(), platform)
         })?;
         if !is_new {
             return Err(ApicError::AlreadyInUse);
         }
-        // SAFETY: same as above. The address comes from the firmware.
+        let cpu = io_apic_destination(registers.cpu_number())?;
+        // SAFETY: the firmware says that the registers of the I/O APIC are at this address. They are only used by this
+        // crate, and the I/O APIC can't access the memory.
         let io_registers = unsafe { platform.map_registers(io_info.phys_addr) }
             .ok_or(ApicError::NotMapped(io_info.phys_addr))?;
 
         pic::disable();
         let io_apic = IoApic::new(io_registers, io_info, &madt);
         local::enable(registers);
-        let cpu = local::cpu_number(registers);
         let timer = LocalTimer::new(registers).ok_or(ApicError::UnknownTimerSpeed)?;
         Ok((Self { io_apic, cpu }, timer))
     }
