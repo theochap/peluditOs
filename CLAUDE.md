@@ -76,7 +76,8 @@ cargo clippy --tests
    - `kmain` calls `boot::<Apic>`. This generic is the only place that chooses the interrupt controller
 6. **Fault Handlers** (`boot/src/faults.rs`): Loads the tables of `crates/interrupts`. This is done first, because a fault resets the computer without them. The IDT can't be changed afterwards, so it already contains the handlers of the interrupts
 7. **Memory** (`boot/src/memory.rs`): Maps the physical memory in the direct map, and gives the multiboot2 memory map (parsed by `crates/multiboot`) to the buddy allocator
-   - The kernel is loaded at 2MB, and followed by a copy of the multiboot2 information and the first page tables. The buddy allocator reserves as many 2MB zones as needed for them, which are all that stays mapped at `KERNEL_VMA`. They have to fit in the first GiB
+   - The kernel is loaded at 2MB, and followed by a copy of the multiboot2 information and the first page tables. The buddy allocator reserves as many 2MB zones as needed for them. They have to fit in the first GiB
+   - `protect_kernel` splits the 2MB pages of the kernel, to only allow what each part needs: the code is read-only, the constants and the IDT are read-only and can't be executed, and the rest can't be executed. This also applies to the direct map. The parts are defined in `link.ld`
    - The only memory allocated before the buddy allocator is ready is for these page tables, by `BootstrapFrames`. The state of the zones is at the end of the biggest region
 8. **Kernel Stack** (`boot/src/stack.rs`): Continues with `main`, on a stack followed by a page that is never mapped. An overflow causes a double fault, which is handled on the backup stack
 9. **Interrupts** (`boot/src/interrupts.rs`): `Interrupts::new` sets up the controller and enables the interrupts, then the timer is started
@@ -105,7 +106,7 @@ The kernel uses the types of the `alloc` crate (`Box`, `Vec`, `BTreeMap`...), no
 
 #### Page Tables (`address_translator`)
 - **VirtualMemTable** / **VirtualMemCell** (`virtual_mem_table.rs`): Recursive page tables, in the format used by the CPU. The `X86P4` to `X86P1` types are in `x86_types.rs`
-- **AddressSpace** (`mod.rs`): Maps and unmaps 4KB (`MemCell`) and 2MB (`MemZone512`) frames. The kernel uses it through `memory::map` and `memory::unmap`, in `memory::VIRTUAL_MEMORY`
+- **AddressSpace** (`mod.rs`): Maps and unmaps 4KB (`MemCell`) and 2MB (`MemZone512`) frames, and splits the large pages (`split_unowned`). The kernel uses it through `memory::map` and `memory::unmap`, in `memory::VIRTUAL_MEMORY`
 
 ### Fault Handling (`crates/interrupts`)
 
@@ -113,6 +114,7 @@ The kernel uses the types of the `alloc` crate (`Box`, `Vec`, `BTreeMap`...), no
 - **Handler** / **DefaultHandler** (`idt.rs`): One type handles all of the faults, with an implementation for each of them. The ones that don't need anything special use the default handler, and are listed with `use_default_handler!`. A forgotten fault doesn't compile
 - **Idt** (`idt.rs`): `Idt::load` sets the handlers of all the faults and interrupts at once, stores the table in a `Once`, and gives its address to the CPU
 - **Segments** (`segments.rs`): The GDT and the TSS. Loading them returns an `Ist`, the proof that the backup stack is ready
+- **BackupStack** (`segments.rs`): Its first page is never used. The kernel unmaps it, so that an overflow causes a fault
 - **cpu.rs**: The assembly code, and most of the unsafe code of the crate
 - The handlers of the kernel are in `boot/src/faults.rs`. They can't wait for a lock, because the code that caused the fault may be holding it
 
@@ -157,4 +159,4 @@ The mistakes that shouldn't compile are tested with `compile_fail` doc tests. Th
 - Virtual memory, with 4-level paging. The size of the first two ranges is `MAX_PHYSICAL_MEMORY` (in `boot/src/memory.rs`), these are the addresses for 256GB:
   - `0xffffff0000000000` (`DIRECT_MAP`): the usable physical memory, up to `MAX_PHYSICAL_MEMORY`, the registers of the devices (without cache), and the ACPI tables (read-only). Use `memory::phys_to_virt` to access a physical address
   - `0xffffff4000000000` (`VIRTUAL_MEMORY`): pages mapped with `memory::map`. The last 64KB are the stack of the kernel, after its guard page
-  - `0xffffffff80000000` (`KERNEL_VMA`): the VGA buffer and the zones of the kernel
+  - `0xffffffff80000000` (`KERNEL_VMA`): the VGA buffer, the kernel and the copy of the multiboot2 information. Nothing is writable and executable

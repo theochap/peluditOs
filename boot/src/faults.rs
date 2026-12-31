@@ -5,7 +5,7 @@
 //! faults can't be disabled.
 #![forbid(unsafe_code)]
 
-use core::fmt::Write;
+use core::{fmt::Write, ops::Range};
 
 use pelu_graphics::{VGA_STATE, kprintln};
 use pelu_interrupts::{
@@ -20,6 +20,23 @@ use crate::{interrupts::Tick, memory::KERNEL_STACK_GUARD, stop};
 
 /// The size of the stack used for the double faults, which only print a message.
 const BACKUP_STACK_SIZE: usize = 16 << 10;
+
+/// The page before the backup stack, see [`backup_stack_guard`].
+static BACKUP_STACK_GUARD: Once<Range<usize>> = Once::new();
+
+/// Returns the page before the backup stack. It should never be mapped, to detect the overflows of this stack.
+pub fn backup_stack_guard() -> Range<usize> {
+    let guard = BACKUP_STACK_GUARD.get();
+    guard.expect("the backup stack isn't used yet").clone()
+}
+
+static IDT: Once<Idt> = Once::new();
+
+/// Returns the page of the IDT. Nothing changes it after [`init`].
+pub fn idt_page() -> Range<usize> {
+    let idt = &raw const *IDT.get().expect("the IDT isn't used yet");
+    idt as usize..idt.wrapping_add(1) as usize
+}
 
 /// The handlers of all the faults.
 struct Faults;
@@ -68,7 +85,6 @@ use_default_handler!(
 pub fn init<C: InterruptController>() -> LoadedIdt<C> {
     static SEGMENTS: Mutex<Segments> = Mutex::new(Segments::new());
     static BACKUP_STACK: Mutex<BackupStack<BACKUP_STACK_SIZE>> = Mutex::new(BackupStack::new());
-    static IDT: Once<Idt> = Once::new();
 
     /// The CPU changes these values until it's turned off, so the lock is never released.
     fn take<T>(value: &'static Mutex<T>) -> &'static mut T {
@@ -79,8 +95,10 @@ pub fn init<C: InterruptController>() -> LoadedIdt<C> {
         )
     }
 
+    let backup_stack = take(&BACKUP_STACK);
+    BACKUP_STACK_GUARD.call_once(|| backup_stack.guard_page());
     let backup_stack = take(&SEGMENTS)
-        .load(take(&BACKUP_STACK))
+        .load(backup_stack)
         .expect("the segments are already loaded");
 
     Idt::load::<C, Faults, Tick>(&IDT, backup_stack)

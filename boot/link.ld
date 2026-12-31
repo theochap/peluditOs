@@ -33,11 +33,14 @@ SECTIONS
 
     .text ALIGN(PAGE_SIZE) : AT(ADDR(.text) - KERNEL_VMA)
     {
+        __text_start = .;
         *(.text .text.*)
     }
 
+    /* The kernel can't change anything from here to `.data`: `src/memory.rs` makes the pages read-only */
     .rodata ALIGN(PAGE_SIZE) : AT(ADDR(.rodata) - KERNEL_VMA)
     {
+        __rodata_start = .;
         *(.rodata .rodata.*)
     }
 
@@ -47,6 +50,7 @@ SECTIONS
 
     .data ALIGN(PAGE_SIZE) : AT(ADDR(.data) - KERNEL_VMA)
     {
+        __data_start = .;
         *(.data .data.*)
     }
 

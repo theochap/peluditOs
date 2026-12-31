@@ -5,6 +5,7 @@
 
 use core::{
     mem::offset_of,
+    ops::Range,
     sync::atomic::{AtomicBool, Ordering},
 };
 
@@ -64,24 +65,42 @@ impl<F: Fault<Output = !>, const N: u8> StackFor<F> for Ist<N> {
     };
 }
 
-/// The memory of a backup stack.
-///
+const PAGE_SIZE: usize = 4096;
+
+/// The memory of a backup stack, which contains whole pages:
 /// ```compile_fail,E0080
 /// let too_small = pelu_interrupts::BackupStack::<100>::new();
 /// ```
-#[repr(C, align(16))]
-pub struct BackupStack<const SIZE: usize>([u8; SIZE]);
+///
+/// There is another page before it, which is never used. The kernel should unmap it, see [`Self::guard_page`].
+#[repr(C, align(4096))]
+pub struct BackupStack<const SIZE: usize> {
+    guard_page: [u8; PAGE_SIZE],
+    stack: [u8; SIZE],
+}
 
 impl<const SIZE: usize> BackupStack<SIZE> {
     #[expect(clippy::new_without_default, reason = "this is only used in statics")]
     pub const fn new() -> Self {
         const {
             assert!(
-                SIZE >= 4096 && SIZE.is_multiple_of(16),
-                "a backup stack needs at least 4KiB, and has to be aligned to 16 bytes"
+                SIZE > 0 && SIZE.is_multiple_of(PAGE_SIZE),
+                "a backup stack needs at least one page of 4KiB, and only whole pages"
             )
         };
-        Self([0; SIZE])
+        Self {
+            guard_page: [0; PAGE_SIZE],
+            stack: [0; SIZE],
+        }
+    }
+
+    /// Returns the addresses of the page before the stack.
+    ///
+    /// Without it, an overflow of the stack would overwrite something else. If this page isn't mapped, it causes a
+    /// fault instead.
+    pub fn guard_page(&self) -> Range<usize> {
+        let start = (&raw const self.guard_page).addr();
+        start..start + PAGE_SIZE
     }
 }
 

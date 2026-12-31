@@ -3,8 +3,8 @@ use core::ptr::write_volatile;
 use pelu_interrupts::InterruptMutex;
 use spin::Lazy;
 
-/// The VGA buffer is at the physical address 0xb8000, which the kernel maps in the higher half.
-const VGA_BUFFER_ADDRESS: *mut u8 = 0xffff_ffff_800b_8000 as *mut u8;
+/// The VGA buffer is at the physical address 0xb8000, which the kernel maps in the higher half. It uses a single page.
+pub const VGA_BUFFER_ADDRESS: *mut u8 = 0xffff_ffff_800b_8000 as *mut u8;
 
 pub(crate) const VGA_WIDTH: u8 = 80;
 pub(crate) const VGA_HEIGHT: u8 = 25;

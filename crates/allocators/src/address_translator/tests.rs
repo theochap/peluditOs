@@ -166,6 +166,7 @@ fn test_map() {
         executable: true,
         cached: true,
     };
+    assert_eq!(PageFlags::READ_EXECUTE, executable);
 
     let small = start + 5 * GB + 6 * MB + 7 * PAGE_SIZE;
     let large = start + 5 * GB + 8 * MB;
@@ -352,6 +353,84 @@ fn test_unowned() {
     assert_eq!(unmap(range.end), Err(MapError::NotMapped));
     assert_eq!(take_flushed(), [range.end]);
     assert_eq!(setup.walk(range.end), None);
+}
+
+#[test]
+fn test_split() {
+    let range = 2 * GB..3 * GB;
+    let mut setup = Setup::new(16, range.clone());
+    let (start, phys_addr) = (GB, 6 * MB);
+    let read_write = PageFlags::READ_WRITE;
+
+    /// The flags of a small page, from its position in the large page.
+    fn flags(i: usize) -> Option<PageFlags> {
+        match i % 5 {
+            0 => Some(PageFlags::READ_WRITE),
+            1 => Some(PageFlags::READ_ONLY),
+            2 => Some(PageFlags::READ_EXECUTE),
+            3 => Some(PageFlags::REGISTERS),
+            _ => None,
+        }
+    }
+    let split = |setup: &mut Setup, virt_addr| unsafe {
+        let page_flags = |addr| flags((addr - virt_addr) / PAGE_SIZE);
+        setup
+            .address_space
+            .split_unowned(&mut setup.allocator, virt_addr, page_flags)
+    };
+
+    // There isn't anything to split.
+    assert_eq!(split(&mut setup, start), Err(MapError::NotMapped));
+    for virt_addr in [start, start + 2 * MB] {
+        let offset = virt_addr - start;
+        unsafe {
+            setup.address_space.map_unowned::<MemZone512>(
+                &mut setup.allocator,
+                virt_addr,
+                phys_addr + offset,
+                read_write,
+            )
+        }
+        .unwrap();
+    }
+    assert_eq!(split(&mut setup, start + 4 * MB), Err(MapError::NotMapped));
+    // The wrong addresses
+    assert_eq!(
+        split(&mut setup, start + PAGE_SIZE),
+        Err(MapError::InvalidAddress)
+    );
+    assert_eq!(
+        split(&mut setup, range.start),
+        Err(MapError::InvalidAddress)
+    );
+
+    let num_used = setup.allocator.num_used();
+    take_flushed();
+    assert_eq!(split(&mut setup, start), Ok(()));
+    assert_eq!(setup.allocator.num_used(), num_used + 1);
+    let pages: Vec<usize> = (0..512).map(|i| start + i * PAGE_SIZE).collect();
+    assert_eq!(take_flushed(), pages);
+
+    for (i, virt_addr) in pages.into_iter().enumerate() {
+        let expected = flags(i).map(|flags| (phys_addr + i * PAGE_SIZE + 0x123, flags));
+        assert_eq!(setup.walk(virt_addr + 0x123), expected, "page {i}");
+        let translated = setup.address_space.translate(virt_addr + 0x123).ok();
+        assert_eq!(translated, expected.map(|(phys_addr, _)| phys_addr));
+    }
+    // The next page didn't change.
+    let next = (phys_addr + 2 * MB, read_write);
+    assert_eq!(setup.walk(start + 2 * MB), Some(next));
+
+    // It can't be split twice.
+    assert_eq!(split(&mut setup, start), Err(MapError::NotMapped));
+
+    // Nothing changes if there isn't enough memory for the table.
+    while setup.allocator.alloc().is_ok() {}
+    assert_eq!(
+        split(&mut setup, start + 2 * MB),
+        Err(MapError::OutOfMemory)
+    );
+    assert_eq!(setup.walk(start + 2 * MB), Some(next));
 }
 
 #[test]

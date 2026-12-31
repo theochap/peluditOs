@@ -60,6 +60,12 @@ impl PageFlags {
         executable: false,
         cached: true,
     };
+    /// The code of the kernel.
+    pub const READ_EXECUTE: Self = Self {
+        writable: false,
+        executable: true,
+        cached: true,
+    };
     /// The registers of a device.
     pub const REGISTERS: Self = Self {
         writable: true,
@@ -152,6 +158,10 @@ impl<const LARGE_PAGE_SIZE: usize, Inner: VirtualMemCellExt>
 {
     pub(super) fn large_page(phys_addr: usize, flags: PageFlags) -> Self {
         Self(page_bits(phys_addr, flags) | LARGE_PAGE, PhantomData)
+    }
+
+    pub(super) fn from_table(cell: VirtualMemCell<Inner>) -> Self {
+        Self(cell.0, PhantomData)
     }
 
     pub(super) fn get(&self) -> TableOrLargePage<'_, LARGE_PAGE_SIZE, Inner> {
