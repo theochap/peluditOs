@@ -98,7 +98,7 @@ mod tests;
 
 pub use controller::{
     FIRST_VECTOR, Interrupt, InterruptController, InterruptEntry, InterruptHandler, Interrupts,
-    Line, LoadedIdt, Timer, UnavailableLine, UnsupportedPeriod,
+    Line, LoadedIdt, Timer, UnavailableLine, UnsupportedPeriod, num_unexpected_interrupts,
 };
 pub use cpu::{breakpoint, halt, wait_for_interrupt};
 pub use frame::FaultFrame;

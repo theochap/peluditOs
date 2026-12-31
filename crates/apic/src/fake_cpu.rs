@@ -5,14 +5,16 @@ use core::{
     arch::x86_64::CpuidResult,
     cell::{Cell, RefCell},
 };
-use std::{boxed::Box, thread_local, vec::Vec};
+use std::{boxed::Box, collections::BTreeMap, thread_local, vec::Vec};
 
-use crate::port::Port;
+use crate::{port::Port, registers::LocalRegister};
 
 thread_local! {
     /// The leaves of `cpuid`, with `eax`, `ebx`, `ecx` and `edx`. The CPU only has a local APIC by default.
     pub(crate) static CPUID: RefCell<Vec<(u32, [u32; 4])>> =
         const { RefCell::new(Vec::new()) };
+    /// The registers of the local APIC in the x2APIC mode, with their number. Reading the other ones causes a fault.
+    pub(crate) static X2APIC: RefCell<BTreeMap<u32, u32>> = const { RefCell::new(BTreeMap::new()) };
     pub(crate) static APIC_BASE: Cell<u64> = const { Cell::new(0xfee0_0900) };
     /// The number of cycles that the PIT needs for each count, or `None` if it doesn't work.
     pub(crate) static CYCLES_PER_COUNT: Cell<Option<u64>> = const { Cell::new(Some(1000)) };
@@ -39,6 +41,24 @@ pub(crate) fn cpuid(leaf: u32) -> Option<CpuidResult> {
 
 pub(crate) fn apic_base() -> u64 {
     APIC_BASE.get()
+}
+
+pub(crate) fn read_x2apic(register: LocalRegister) -> u32 {
+    X2APIC.with_borrow(|registers| registers[&register.msr()])
+}
+
+pub(crate) fn write_x2apic(register: LocalRegister, value: u32) {
+    X2APIC.with_borrow_mut(|registers| {
+        registers.insert(register.msr(), value);
+        // This ends the interrupt with the highest vector.
+        if register == LocalRegister::EndOfInterrupt {
+            let mut in_service = LocalRegister::IN_SERVICE.into_iter().rev();
+            let last = in_service.find(|register| registers[&register.msr()] != 0);
+            if let Some(bits) = last.and_then(|register| registers.get_mut(&register.msr())) {
+                *bits &= !(1 << bits.ilog2());
+            }
+        }
+    });
 }
 
 pub(crate) fn cycles() -> u64 {

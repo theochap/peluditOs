@@ -6,8 +6,8 @@ use spin::Once;
 
 use crate::{
     controller::{
-        Interrupt, InterruptController, InterruptEntry, InterruptHandler, LoadedIdt, Timer,
-        check_interrupts, line_entries,
+        FIRST_VECTOR, Interrupt, InterruptController, InterruptEntry, InterruptHandler, LoadedIdt,
+        Timer, UnexpectedStub, check_interrupts, line_entries,
     },
     cpu,
     faults::{Fault, FaultHandlers, FaultInfo},
@@ -265,6 +265,7 @@ impl Idt {
     ///     }
     ///     fn disable(&mut self, _line: Line) {}
     ///     fn end(_line: Line) {}
+    ///     fn end_unexpected() {}
     /// }
     ///
     /// struct Tick;
@@ -318,7 +319,8 @@ impl Idt {
         );
     }
 
-    /// Sets the handlers of all the interrupts that the controller `C` can send. `T` handles the timer.
+    /// Sets the handlers of all the interrupts that the controller `C` can send. `T` handles the timer. The interrupts
+    /// with another vector are ignored.
     fn set_interrupts<C: InterruptController, T: InterruptHandler<C::Timer>>(&mut self) {
         const {
             check_interrupts(
@@ -339,6 +341,14 @@ impl Idt {
         {
             let addr = interrupt.stub as *const ();
             self.set(interrupt.vector, Entry::new(addr as u64, 0));
+        }
+
+        // A vector without an entry would cause a fault.
+        let unexpected = cpu::stub::<UnexpectedStub<C>> as *const ();
+        for vector in FIRST_VECTOR..=u8::MAX {
+            if self.0[vector as usize] == Entry::EMPTY {
+                self.set(vector, Entry::new(unexpected as u64, 0));
+            }
         }
     }
 

@@ -3,7 +3,12 @@
 //! The kernel chooses an [`InterruptController`], and [`Interrupts::new`] does the rest. To support other hardware,
 //! implement the traits of this module and choose this controller instead.
 
-use core::{fmt, marker::PhantomData, time::Duration};
+use core::{
+    fmt,
+    marker::PhantomData,
+    sync::atomic::{AtomicUsize, Ordering},
+    time::Duration,
+};
 
 use crate::{
     cpu,
@@ -125,6 +130,10 @@ pub trait InterruptController: Sized + 'static {
 
     /// Same as [`Interrupt::end`], for the interrupt of a line.
     fn end(line: Line);
+
+    /// Same as [`Interrupt::end`], for a vector that we don't use. This happens if the firmware didn't handle all of its
+    /// interrupts before starting the kernel.
+    fn end_unexpected();
 }
 
 /// An interrupt and its handler, to put in the IDT.
@@ -220,6 +229,29 @@ pub(crate) const fn line_entries<C: InterruptController>() -> [InterruptEntry; L
         };
     }
     entries!(0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15)
+}
+
+/// The number of interrupts with a vector that we don't use.
+static NUM_UNEXPECTED: AtomicUsize = AtomicUsize::new(0);
+
+/// Returns the number of interrupts that were ignored, because nothing uses their vector.
+///
+/// There can be some of them right after [`Interrupts::new`], if the firmware didn't handle all of its interrupts. After
+/// that, a device uses the wrong vector.
+pub fn num_unexpected_interrupts() -> usize {
+    NUM_UNEXPECTED.load(Ordering::Relaxed)
+}
+
+/// The code to run for all of the vectors that nothing uses.
+pub(crate) struct UnexpectedStub<C>(PhantomData<C>);
+
+impl<C: InterruptController> cpu::Stub for UnexpectedStub<C> {
+    const HAS_ERROR_CODE: bool = false;
+
+    extern "C" fn handle(_frame: &crate::FaultFrame) {
+        NUM_UNEXPECTED.fetch_add(1, Ordering::Relaxed);
+        C::end_unexpected();
+    }
 }
 
 /// The code to run for the interrupt `I`.
